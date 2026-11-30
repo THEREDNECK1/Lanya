@@ -12,6 +12,7 @@ mod projects;
 mod tickets;
 mod transcode;
 mod ui;
+mod updater;
 mod watcher;
 
 pub(crate) use app::AppView;
@@ -146,6 +147,8 @@ pub(crate) struct ResolveSidecarApp {
     autostart_attempted_for_session: bool,
     rclone_handle: Option<Child>,
     last_health_poll: Instant,
+    pub(crate) updater_ctx: Arc<updater::UpdaterContext>,
+    pub(crate) update_modal_dismissed: bool,
 }
 
 impl Drop for ResolveSidecarApp {
@@ -618,6 +621,8 @@ fn collect_branch_tags(repo: &Repository) -> HashMap<Oid, Vec<String>> {
 
 impl ResolveSidecarApp {
     fn new() -> Self {
+        updater::cleanup_old_update_artifacts();
+
         let mut boot_status = if Path::new(r"Z:\").exists() {
             "Z:\\ connected".to_string()
         } else {
@@ -722,6 +727,8 @@ impl ResolveSidecarApp {
             autostart_attempted_for_session: false,
             rclone_handle: None,
             last_health_poll: Instant::now(),
+            updater_ctx: updater::start_background_checker(),
+            update_modal_dismissed: false,
         };
         app.load_github_collab_state();
         app.check_rclone_remote_auth();
@@ -1567,6 +1574,31 @@ impl ResolveSidecarApp {
             Self::post_startup_utility_hotkey();
         }
     }
+
+    pub(crate) fn update_state(&self) -> updater::UpdateState {
+        self.updater_ctx.snapshot()
+    }
+
+    pub(crate) fn start_in_place_update(&mut self, version: String, download_url: String) {
+        self.update_modal_dismissed = false;
+        updater::begin_in_place_update(Arc::clone(&self.updater_ctx), version, download_url);
+    }
+
+    pub(crate) fn restart_for_update(&mut self, exe_path: &Path) {
+        if let Err(err) = updater::spawn_detached_and_exit(exe_path) {
+            if let Ok(mut guard) = self.updater_ctx.state.lock() {
+                *guard = updater::UpdateState::Error(err.clone());
+            }
+            self.status_message = err;
+        }
+    }
+
+    pub(crate) fn dismiss_update_error(&mut self) {
+        if let Ok(mut guard) = self.updater_ctx.state.lock() {
+            *guard = updater::UpdateState::Idle;
+        }
+        self.update_modal_dismissed = false;
+    }
 }
 
 impl eframe::App for ResolveSidecarApp {
@@ -1589,7 +1621,14 @@ impl eframe::App for ResolveSidecarApp {
             self.storage_state = detect_storage_state(rclone_active);
         }
 
-        ctx.request_repaint_after(Duration::from_millis(400));
+        if matches!(
+            self.updater_ctx.snapshot(),
+            updater::UpdateState::Downloading { .. }
+        ) {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
         ui::render_app(self, ctx);
     }
 }

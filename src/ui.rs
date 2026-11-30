@@ -459,6 +459,50 @@ pub(crate) fn render_app(app: &mut ResolveSidecarApp, ctx: &egui::Context) {
                     if ui.add(fork_btn).clicked() {
                         app.show_fork_sandbox_modal = true;
                     }
+
+                    match app.update_state() {
+                        crate::updater::UpdateState::Available { version, .. }
+                            if app.update_modal_dismissed =>
+                        {
+                            let update_pill = egui::Button::new(
+                                RichText::new(format!("\u{2728} v{version}"))
+                                    .strong()
+                                    .size(10.5_f32)
+                                    .color(ACCENT_CYAN),
+                            )
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                ACCENT_CYAN.linear_multiply(0.65_f32),
+                            ))
+                            .rounding(Rounding::same(4.0_f32));
+                            if ui
+                                .add(update_pill)
+                                .on_hover_text("Click to view Lanya update details")
+                                .clicked()
+                            {
+                                app.update_modal_dismissed = false;
+                            }
+                        }
+                        crate::updater::UpdateState::ReadyToRestart { .. } => {
+                            let restart_pill = egui::Button::new(
+                                RichText::new("\u{2728} Restart to Update")
+                                    .strong()
+                                    .size(10.5_f32)
+                                    .color(ACCENT_TEAL),
+                            )
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                ACCENT_TEAL.linear_multiply(0.75_f32),
+                            ))
+                            .rounding(Rounding::same(4.0_f32));
+                            if ui.add(restart_pill).clicked() {
+                                app.update_modal_dismissed = false;
+                            }
+                        }
+                        _ => {}
+                    }
                 });
             });
         });
@@ -830,6 +874,8 @@ fn draw_gear_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
             app.confirm_delete_project = None;
         }
     }
+
+    render_update_modal(app, ctx);
 
     egui::CentralPanel::default()
         .frame(
@@ -3347,6 +3393,354 @@ fn branch_for_commit(app: &ResolveSidecarApp, commit: &crate::GitCommitNode) -> 
         return Some(app.current_branch.clone());
     }
     None
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_release_notes_lines(ui: &mut egui::Ui, notes: &str) {
+    for raw_line in notes.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            ui.add_space(4.0_f32);
+            continue;
+        }
+        if let Some(heading) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("## "))
+            .or_else(|| line.strip_prefix("# "))
+        {
+            ui.add_space(4.0_f32);
+            ui.label(
+                RichText::new(heading.trim())
+                    .strong()
+                    .size(12.0_f32)
+                    .color(TEXT_PRIMARY),
+            );
+        } else if let Some(bullet) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("\u{2022}")
+                        .size(11.5_f32)
+                        .color(ACCENT_CYAN),
+                );
+                ui.label(
+                    RichText::new(bullet.trim())
+                        .size(11.5_f32)
+                        .color(TEXT_SECONDARY),
+                );
+            });
+        } else {
+            ui.label(
+                RichText::new(line)
+                    .size(11.5_f32)
+                    .color(TEXT_SECONDARY),
+            );
+        }
+    }
+}
+
+fn render_update_modal(app: &mut ResolveSidecarApp, ctx: &egui::Context) {
+    use crate::updater::UpdateState;
+
+    let state = app.update_state();
+    let should_show = match &state {
+        UpdateState::Idle => false,
+        UpdateState::Available { .. } | UpdateState::Error(_) => !app.update_modal_dismissed,
+        UpdateState::Downloading { .. } | UpdateState::ReadyToRestart { .. } => true,
+    };
+
+    if !should_show {
+        return;
+    }
+
+    // Darkened backdrop behind the central modal.
+    let screen_rect = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("lanya_update_modal_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen_rect.min)
+        .show(ctx, |ui| {
+            let (rect, _) =
+                ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, Rounding::ZERO, Color32::from_black_alpha(175));
+        });
+
+    let target_version = match &state {
+        UpdateState::Available { version, .. }
+        | UpdateState::Downloading { version, .. }
+        | UpdateState::ReadyToRestart { version, .. } => version.clone(),
+        UpdateState::Error(_) | UpdateState::Idle => String::new(),
+    };
+
+    egui::Window::new("Lanya Update Available")
+        .id(egui::Id::new("lanya_update_modal"))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(480.0_f32, 330.0_f32))
+        .frame(
+            Frame::none()
+                .fill(BG_SURFACE)
+                .rounding(Rounding::same(10.0_f32))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .inner_margin(Margin::same(20.0_f32)),
+        )
+        .show(ctx, |ui| {
+            // Header
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("\u{2728} Lanya Update Available")
+                        .strong()
+                        .size(16.0_f32)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !target_version.is_empty() {
+                        Frame::none()
+                            .fill(BG_ELEVATED)
+                            .rounding(Rounding::same(5.0_f32))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                ACCENT_CYAN.linear_multiply(0.6_f32),
+                            ))
+                            .inner_margin(Margin::symmetric(8.0_f32, 3.0_f32))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "v{} \u{2192} v{}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        target_version
+                                    ))
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(ACCENT_CYAN),
+                                );
+                            });
+                    }
+                });
+            });
+
+            ui.add_space(12.0_f32);
+
+            match state {
+                UpdateState::Available {
+                    version,
+                    release_notes,
+                    download_url,
+                } => {
+                    ui.label(
+                        RichText::new("Release Notes")
+                            .strong()
+                            .size(11.5_f32)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(6.0_f32);
+
+                    Frame::none()
+                        .fill(BG_BASE)
+                        .rounding(Rounding::same(6.0_f32))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .inner_margin(Margin::same(12.0_f32))
+                        .show(ui, |ui| {
+                            ui.set_min_width(416.0_f32);
+                            ScrollArea::vertical()
+                                .max_height(170.0_f32)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    render_release_notes_lines(ui, &release_notes);
+                                });
+                        });
+
+                    ui.add_space(16.0_f32);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let update_btn = egui::Button::new(
+                            RichText::new("Update Now")
+                                .strong()
+                                .size(12.0_f32)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_CYAN_DARK)
+                        .rounding(Rounding::same(5.0_f32))
+                        .min_size(Vec2::new(112.0_f32, 30.0_f32));
+                        if ui.add(update_btn).clicked() {
+                            app.start_in_place_update(version, download_url);
+                        }
+
+                        ui.add_space(8.0_f32);
+
+                        let later_btn = egui::Button::new(
+                            RichText::new("Remind Me Later")
+                                .size(11.5_f32)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .fill(BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .rounding(Rounding::same(5.0_f32))
+                        .min_size(Vec2::new(124.0_f32, 30.0_f32));
+                        if ui.add(later_btn).clicked() {
+                            app.update_modal_dismissed = true;
+                        }
+                    });
+                }
+                UpdateState::Downloading {
+                    progress,
+                    downloaded_bytes,
+                    total_bytes,
+                    speed_bps,
+                    status,
+                    ..
+                } => {
+                    ui.add_space(16.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&status)
+                                .strong()
+                                .size(12.5_f32)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.0}%", progress * 100.0_f32))
+                                    .monospace()
+                                    .strong()
+                                    .size(12.5_f32)
+                                    .color(ACCENT_CYAN),
+                            );
+                        });
+                    });
+
+                    ui.add_space(10.0_f32);
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(440.0_f32)
+                            .desired_height(14.0_f32)
+                            .fill(ACCENT_CYAN_DARK)
+                            .rounding(Rounding::same(5.0_f32)),
+                    );
+
+                    ui.add_space(10.0_f32);
+                    let speed_label = if speed_bps > 1.0 {
+                        format!("{}/s", format_bytes(speed_bps as u64))
+                    } else {
+                        "Calculating...".to_string()
+                    };
+                    let size_label = if total_bytes > 0 {
+                        format!(
+                            "{} / {}",
+                            format_bytes(downloaded_bytes),
+                            format_bytes(total_bytes)
+                        )
+                    } else {
+                        format_bytes(downloaded_bytes)
+                    };
+                    ui.label(
+                        RichText::new(format!("{size_label}  \u{2022}  {speed_label}"))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+                UpdateState::ReadyToRestart { version, exe_path } => {
+                    ui.add_space(12.0_f32);
+                    Frame::none()
+                        .fill(BG_BASE)
+                        .rounding(Rounding::same(6.0_f32))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            ACCENT_TEAL.linear_multiply(0.5_f32),
+                        ))
+                        .inner_margin(Margin::same(14.0_f32))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Lanya v{version} is installed and ready to launch."
+                                ))
+                                .strong()
+                                .size(13.0_f32)
+                                .color(ACCENT_TEAL),
+                            );
+                            ui.add_space(6.0_f32);
+                            ui.label(
+                                RichText::new(
+                                    "Click Restart Lanya to relaunch with the new version. No UAC prompt or manual installer is required.",
+                                )
+                                .size(11.5_f32)
+                                .color(TEXT_SECONDARY),
+                            );
+                        });
+
+                    ui.add_space(20.0_f32);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let restart_btn = egui::Button::new(
+                            RichText::new("Restart Lanya")
+                                .strong()
+                                .size(12.5_f32)
+                                .color(Color32::from_rgb(15, 23, 42)),
+                        )
+                        .fill(ACCENT_TEAL)
+                        .rounding(Rounding::same(5.0_f32))
+                        .min_size(Vec2::new(132.0_f32, 32.0_f32));
+                        if ui.add(restart_btn).clicked() {
+                            app.restart_for_update(&exe_path);
+                        }
+                    });
+                }
+                UpdateState::Error(err_msg) => {
+                    ui.add_space(8.0_f32);
+                    Frame::none()
+                        .fill(BG_BASE)
+                        .rounding(Rounding::same(6.0_f32))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_RED.linear_multiply(0.6_f32)))
+                        .inner_margin(Margin::same(12.0_f32))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Update failed")
+                                    .strong()
+                                    .size(12.5_f32)
+                                    .color(ACCENT_RED),
+                            );
+                            ui.add_space(4.0_f32);
+                            ui.label(
+                                RichText::new(err_msg)
+                                    .size(11.0_f32)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    ui.add_space(16.0_f32);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let dismiss_btn = egui::Button::new(
+                            RichText::new("Dismiss")
+                                .size(11.5_f32)
+                                .color(TEXT_PRIMARY),
+                        )
+                        .fill(BG_ELEVATED)
+                        .rounding(Rounding::same(5.0_f32));
+                        if ui.add(dismiss_btn).clicked() {
+                            app.dismiss_update_error();
+                        }
+                    });
+                }
+                UpdateState::Idle => {}
+            }
+        });
 }
 
 #[cfg(test)]
