@@ -1,4 +1,7 @@
 /target
+/bin
+__pycache__/
+*.pyc
 Timelines/Restore_*.otio
 Timelines/*.otio.tmp
 Timelines/*.signal

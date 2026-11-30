@@ -17,7 +17,27 @@ pub struct ClipMeta {
     pub media_path: Option<String>,
 }
 
-fn normalize_otio_target_url(raw_url: &str) -> Option<String> {
+fn percent_decode_url(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn normalize_otio_target_url(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return None;
@@ -26,7 +46,7 @@ fn normalize_otio_target_url(raw_url: &str) -> Option<String> {
         .strip_prefix("file:///")
         .or_else(|| trimmed.strip_prefix("file://"))
         .unwrap_or(trimmed);
-    let decoded = stripped.replace("%20", " ");
+    let decoded = percent_decode_url(stripped);
     #[cfg(windows)]
     let normalized = decoded.replace('/', "\\");
     #[cfg(not(windows))]
@@ -60,10 +80,15 @@ pub fn rewrite_otio_media_target(
     let target_norm = normalize_otio_target_url(old_path)
         .unwrap_or_else(|| old_path.trim().to_string())
         .to_ascii_lowercase();
+    let target_fname = Path::new(&target_norm)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
 
     fn rewrite_children(
         children: &mut [Value],
         target_norm: &str,
+        target_fname: Option<&str>,
         new_z_path: &str,
         updated: &mut usize,
     ) {
@@ -84,7 +109,14 @@ pub fn rewrite_otio_media_target(
                         if let Some(val) = item.pointer_mut(pointer) {
                             if let Some(curr_str) = val.as_str() {
                                 if let Some(curr_norm) = normalize_otio_target_url(curr_str) {
-                                    if curr_norm.to_ascii_lowercase() == target_norm {
+                                    let curr_lower = curr_norm.to_ascii_lowercase();
+                                    let fname_matches = target_fname.is_some_and(|tf| {
+                                        Path::new(&curr_lower)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .is_some_and(|cf| cf == tf)
+                                    });
+                                    if curr_lower == target_norm || fname_matches {
                                         *val = Value::String(new_z_path.to_string());
                                         *updated += 1;
                                     }
@@ -95,7 +127,7 @@ pub fn rewrite_otio_media_target(
                 }
                 "Stack.1" | "Track.1" => {
                     if let Some(nested) = item.get_mut("children").and_then(|c| c.as_array_mut()) {
-                        rewrite_children(nested, target_norm, new_z_path, updated);
+                        rewrite_children(nested, target_norm, target_fname, new_z_path, updated);
                     }
                 }
                 _ => {}
@@ -110,7 +142,13 @@ pub fn rewrite_otio_media_target(
     {
         for track in tracks {
             if let Some(children) = track.get_mut("children").and_then(|c| c.as_array_mut()) {
-                rewrite_children(children, &target_norm, new_z_path, &mut updated);
+                rewrite_children(
+                    children,
+                    &target_norm,
+                    target_fname.as_deref(),
+                    new_z_path,
+                    &mut updated,
+                );
             }
         }
     }
@@ -754,6 +792,43 @@ mod tests {
         let snap = parse_otio(&updated).unwrap();
         let clip = snap.clips.values().next().unwrap();
         assert_eq!(clip.media_path.as_deref(), Some(r"Z:\Proxies\A001.mov"));
+
+        // Verify URL-encoded spaces & case-insensitive filename matching on audio tracks
+        let audio_sample = r#"{
+            "OTIO_SCHEMA": "Timeline.1",
+            "name": "Cut",
+            "tracks": {
+                "children": [
+                    {
+                        "name": "A1",
+                        "kind": "Audio",
+                        "children": [
+                            {
+                                "OTIO_SCHEMA": "Clip.2",
+                                "name": "ES_289405_Test of Time - Roots and Recognition.mp3",
+                                "media_reference": {
+                                    "OTIO_SCHEMA": "ExternalReference.1",
+                                    "target_url": "file:///C:/Users/zanem/Downloads/ES_289405_Test%20of%20Time%20-%20Roots%20and%20Recognition.mp3"
+                                },
+                                "source_range": {
+                                    "start_time": {"value": 0.0, "rate": 24.0},
+                                    "duration": {"value": 24.0, "rate": 24.0}
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }"#;
+        std::fs::write(&tmp, audio_sample).unwrap();
+        let a_count = rewrite_otio_media_target(
+            &tmp,
+            r"z:\audio\es_289405_test of time - roots and recognition.mp3",
+            r"Z:\Audio\ES_289405_Test of Time - Roots and Recognition.mp3",
+        )
+        .unwrap();
+        assert_eq!(a_count, 1);
+
         let _ = std::fs::remove_file(&tmp);
     }
 }

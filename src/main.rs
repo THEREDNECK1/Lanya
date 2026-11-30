@@ -10,6 +10,7 @@ mod otio_diff;
 mod otio_engine;
 mod projects;
 mod tickets;
+mod transcode;
 mod ui;
 mod watcher;
 
@@ -96,6 +97,8 @@ pub(crate) struct ResolveSidecarApp {
     pub(crate) selected_burst_range: Option<(String, String)>,
     pub(crate) selected_commit_changes: Vec<CommitChangeRow>,
     pub(crate) expanded_group_ids: HashSet<String>,
+    pub(crate) focused_editor: Option<String>,
+    pub(crate) hidden_editors: HashSet<String>,
     pub(crate) show_fork_sandbox_modal: bool,
     pub(crate) fork_sandbox_name: String,
     pub(crate) ai_model_state: Arc<Mutex<ai_engine::AiModelState>>,
@@ -109,11 +112,15 @@ pub(crate) struct ResolveSidecarApp {
     pub(crate) new_ticket_category: tickets::TicketCategory,
     pub(crate) new_ticket_title: String,
     pub(crate) new_ticket_description: String,
+    pub(crate) new_ticket_send_to_github: bool,
     pub(crate) needs_repo_setup: bool,
     pub(crate) setup_remote_url: String,
     pub(crate) setup_editor_handle: String,
     pub(crate) current_view: AppView,
+    pub(crate) settings_tab: app::SettingsTab,
     pub(crate) show_new_project_modal: bool,
+    pub(crate) confirm_delete_project: Option<projects::SavedProject>,
+    pub(crate) pending_initial_load: bool,
     pub(crate) saved_projects: Vec<projects::SavedProject>,
     pub(crate) new_project_name: String,
     pub(crate) new_project_base_dir: String,
@@ -123,10 +130,13 @@ pub(crate) struct ResolveSidecarApp {
     pub(crate) rclone_remote_authenticated: bool,
     pub(crate) rclone_oauth_in_progress: bool,
     pub(crate) rclone_oauth_rx: Option<Receiver<Result<(), String>>>,
+    pub(crate) z_mount_rx: Option<Receiver<Result<Option<Child>, String>>>,
+    pub(crate) z_projects_cache: Vec<projects::SavedProject>,
     pub(crate) github_oauth_in_progress: bool,
     pub(crate) github_oauth_rx: Option<Receiver<Result<String, String>>>,
     pub(crate) ingest_watch_folder: String,
     pub(crate) ingest_queue: Vec<app::IngestJob>,
+    pub(crate) transcode_settings: transcode::TranscodeSettings,
     pub(crate) transcode_worker_handle: Option<Child>,
     pub(crate) github_auth: app::GitHubAuthState,
     #[allow(dead_code)]
@@ -162,35 +172,42 @@ pub(crate) fn configure_hidden_command(cmd: &mut Command) {
 
 pub(crate) fn auto_deploy_resolve_scripts() -> Option<String> {
     let appdata = std::env::var_os("APPDATA")?;
-    let target_dir = PathBuf::from(appdata)
+    let support_dir = PathBuf::from(appdata)
         .join("Blackmagic Design")
         .join("DaVinci Resolve")
-        .join("Support")
-        .join("Fusion")
-        .join("Scripts")
-        .join("Utility");
-    if !target_dir.is_dir() {
-        return None;
-    }
+        .join("Support");
+
+    let target_dirs = [
+        support_dir.join("Fusion").join("Scripts").join("Utility"),
+        support_dir
+            .join("Developer")
+            .join("Scripting")
+            .join("Utility"),
+    ];
 
     let mut synced_any = false;
-    for (filename, content) in [
-        ("sidecar_utility.py", EMBEDDED_SIDECAR_UTILITY_PY),
-        ("sidecar_import.py", EMBEDDED_SIDECAR_IMPORT_PY),
-    ] {
-        let dest = target_dir.join(filename);
-        let needs_write = match std::fs::read_to_string(&dest) {
-            Ok(existing) => existing != content,
-            Err(_) => true,
-        };
-        if needs_write {
-            let tmp = target_dir.join(format!("{filename}.tmp"));
-            if std::fs::write(&tmp, content.as_bytes()).is_ok()
-                && std::fs::rename(&tmp, &dest).is_ok()
-            {
-                synced_any = true;
-            } else {
-                let _ = std::fs::remove_file(&tmp);
+    for target_dir in &target_dirs {
+        if std::fs::create_dir_all(target_dir).is_err() {
+            continue;
+        }
+        for (filename, content) in [
+            ("sidecar_utility.py", EMBEDDED_SIDECAR_UTILITY_PY),
+            ("sidecar_import.py", EMBEDDED_SIDECAR_IMPORT_PY),
+        ] {
+            let dest = target_dir.join(filename);
+            let needs_write = match std::fs::read_to_string(&dest) {
+                Ok(existing) => existing != content,
+                Err(_) => true,
+            };
+            if needs_write {
+                let tmp = target_dir.join(format!("{filename}.tmp"));
+                if std::fs::write(&tmp, content.as_bytes()).is_ok()
+                    && std::fs::rename(&tmp, &dest).is_ok()
+                {
+                    synced_any = true;
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
     }
@@ -239,12 +256,25 @@ pub(crate) fn is_z_drive_missing(media_path: Option<&str>) -> bool {
     let Some(raw) = media_path else {
         return false;
     };
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.starts_with(r"z:\") || lower.starts_with("z:/") {
-        !Path::new(raw.trim()).exists()
-    } else {
-        false
+    let normalized = otio_engine::normalize_otio_target_url(raw)
+        .unwrap_or_else(|| raw.trim().to_string());
+    let lower = normalized.to_ascii_lowercase();
+    if !(lower.starts_with(r"z:\") || lower.starts_with("z:/")) {
+        return false;
     }
+    let exact = Path::new(&normalized);
+    if exact.exists() {
+        return false;
+    }
+    if let Some(fname) = exact.file_name().and_then(|n| n.to_str()) {
+        for sub in ["Audio", "Proxies", "Proxies_720p", "_Inbox"] {
+            let candidate = Path::new(r"Z:\").join(sub).join(fname);
+            if candidate.exists() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn is_local_media_not_on_z(media_path: Option<&str>) -> bool {
@@ -431,35 +461,35 @@ fn summarize_commit_display(
         || raw_message.contains("Timeline snapshot")
         || raw_message.starts_with("micro-save");
 
-    if let Some(curr_raw) = read_commit_cut_otio(repo, commit) {
-        let prev_raw = commit
-            .parent(0)
-            .ok()
-            .and_then(|p| read_commit_cut_otio(repo, &p))
-            .unwrap_or_else(|| {
-                r#"{"OTIO_SCHEMA":"Timeline.1","name":"Timeline","tracks":{"OTIO_SCHEMA":"Stack.1","children":[]}}"#
-                    .to_string()
-            });
-        if let Ok(report) = otio_diff::extract_otio_delta(&prev_raw, &curr_raw) {
-            for t in &report.tracks_affected {
-                let (badge, _) = short_track_badge(t);
-                if !tracks.contains(&badge) {
-                    tracks.push(badge);
-                }
-            }
-            if is_generic && !report.details.is_empty() {
-                return (otio_diff::generate_semantic_commit_message(&report), tracks);
-            }
+    for word in raw_message.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let is_track_token = (word.starts_with('V') || word.starts_with('A'))
+            && word.len() >= 2
+            && word[1..].chars().all(|ch| ch.is_ascii_digit());
+        if is_track_token && !tracks.contains(&word.to_string()) {
+            tracks.push(word.to_string());
         }
     }
 
-    if tracks.is_empty() {
-        for word in raw_message.split(|c: char| !c.is_ascii_alphanumeric()) {
-            let is_track_token = (word.starts_with('V') || word.starts_with('A'))
-                && word.len() >= 2
-                && word[1..].chars().all(|ch| ch.is_ascii_digit());
-            if is_track_token && !tracks.contains(&word.to_string()) {
-                tracks.push(word.to_string());
+    if is_generic {
+        if let Some(curr_raw) = read_commit_cut_otio(repo, commit) {
+            let prev_raw = commit
+                .parent(0)
+                .ok()
+                .and_then(|p| read_commit_cut_otio(repo, &p))
+                .unwrap_or_else(|| {
+                    r#"{"OTIO_SCHEMA":"Timeline.1","name":"Timeline","tracks":{"OTIO_SCHEMA":"Stack.1","children":[]}}"#
+                        .to_string()
+                });
+            if let Ok(report) = otio_diff::extract_otio_delta(&prev_raw, &curr_raw) {
+                for t in &report.tracks_affected {
+                    let (badge, _) = short_track_badge(t);
+                    if !tracks.contains(&badge) {
+                        tracks.push(badge);
+                    }
+                }
+                if !report.details.is_empty() {
+                    return (otio_diff::generate_semantic_commit_message(&report), tracks);
+                }
             }
         }
     }
@@ -586,55 +616,21 @@ fn collect_branch_tags(repo: &Repository) -> HashMap<Oid, Vec<String>> {
     map
 }
 
-fn find_pipeline_bat() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join("pipeline").join("start_pipeline.bat");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let local = PathBuf::from("pipeline").join("start_pipeline.bat");
-    if local.is_file() {
-        return Some(local);
-    }
-    None
-}
-
 impl ResolveSidecarApp {
     fn new() -> Self {
-        let mut rclone_handle = None;
-        let mut boot_status = "System ready".to_string();
+        let mut boot_status = if Path::new(r"Z:\").exists() {
+            "Z:\\ connected".to_string()
+        } else {
+            "Mounting Z:\\ in background...".to_string()
+        };
+
+        let (z_mount_tx, z_mount_rx) = std::sync::mpsc::channel();
         if !Path::new(r"Z:\").exists() {
-            if let Some(pipeline_bat) = find_pipeline_bat() {
-                let mut cmd = Command::new("cmd.exe");
-                cmd.args(["/C", &pipeline_bat.to_string_lossy()]);
-                if let Some(parent) = pipeline_bat.parent() {
-                    cmd.current_dir(parent);
-                }
-                configure_hidden_command(&mut cmd);
-                match cmd.spawn() {
-                    Ok(_) => {
-                        boot_status = "Starting pipeline (Z: mount + transcode worker)...".to_string();
-                    }
-                    Err(err) => {
-                        boot_status = format!("Pipeline start error: {err}");
-                    }
-                }
-            } else {
-                match mount_engine::mount_z_drive() {
-                    Ok(child_opt) => {
-                        rclone_handle = child_opt;
-                        if mount_engine::is_z_mounted() {
-                            boot_status = "Mounted Z:\\ via rclone WebDAV".to_string();
-                        }
-                    }
-                    Err(err) => {
-                        boot_status = format!("Z:\\ mount skipped: {err}");
-                    }
-                }
-            }
+            let _ = std::thread::Builder::new()
+                .name("lanya-z-mount".to_string())
+                .spawn(move || {
+                    let _ = z_mount_tx.send(mount_engine::mount_z_drive());
+                });
         }
 
         let repo_path = detect_active_repo_path();
@@ -660,17 +656,26 @@ impl ResolveSidecarApp {
         let saved_projects = projects::load_saved_projects(&repo_path);
         let current_view = AppView::HomeProjects;
 
+        let initial_watch_folder = repo_path.join("_Inbox").to_string_lossy().to_string();
+        let initial_projects_base = if Path::new(r"Z:\").exists() {
+            r"Z:\Projects".to_string()
+        } else {
+            r"C:\Users\zanem".to_string()
+        };
+
         let mut app = Self {
             repo_path,
             commits: Vec::new(),
             status_message: boot_status,
             resolve_running: is_resolve_running(),
-            storage_state: detect_storage_state(rclone_handle.is_some()),
+            storage_state: detect_storage_state(false),
             current_branch: "main".to_string(),
             selected_commit_oid: None,
             selected_burst_range: None,
             selected_commit_changes: Vec::new(),
             expanded_group_ids: HashSet::new(),
+            focused_editor: None,
+            hidden_editors: HashSet::new(),
             show_fork_sandbox_modal: false,
             fork_sandbox_name: "cold-open".to_string(),
             ai_model_state: ai_engine::start_background_model_setup(),
@@ -684,38 +689,43 @@ impl ResolveSidecarApp {
             new_ticket_category: tickets::TicketCategory::Nitpick,
             new_ticket_title: String::new(),
             new_ticket_description: String::new(),
+            new_ticket_send_to_github: true,
             needs_repo_setup,
             setup_remote_url: "https://github.com/THEREDNECK1/resolve-project-collab".to_string(),
             setup_editor_handle: default_editor,
             current_view,
+            settings_tab: app::SettingsTab::GoogleDrive,
             show_new_project_modal: false,
+            confirm_delete_project: None,
+            pending_initial_load: !needs_repo_setup,
             saved_projects,
             new_project_name: String::new(),
-            new_project_base_dir: r"C:\Users\zanem".to_string(),
+            new_project_base_dir: initial_projects_base,
             storage_drive_letter: "Z:".to_string(),
             storage_remote_name: "gdrive".to_string(),
             storage_remote_subfolder: "Resolve_Cloud_Storage".to_string(),
             rclone_remote_authenticated: false,
             rclone_oauth_in_progress: false,
             rclone_oauth_rx: None,
+            z_mount_rx: Some(z_mount_rx),
+            z_projects_cache: Vec::new(),
             github_oauth_in_progress: false,
             github_oauth_rx: None,
-            ingest_watch_folder: r"Z:\_Inbox".to_string(),
+            ingest_watch_folder: initial_watch_folder,
             ingest_queue: Vec::new(),
+            transcode_settings: transcode::TranscodeSettings::default(),
             transcode_worker_handle: None,
             github_auth: app::GitHubAuthState::default(),
             timeline_watcher,
             event_rx,
             utility_daemon_handle: None,
             autostart_attempted_for_session: false,
-            rclone_handle,
+            rclone_handle: None,
             last_health_poll: Instant::now(),
         };
         app.load_github_collab_state();
         app.check_rclone_remote_auth();
-        if !app.needs_repo_setup {
-            app.reload_git_dag();
-        }
+        app.refresh_z_projects_cache();
         app.ensure_resolve_autostart_daemon();
         app
     }
@@ -862,7 +872,10 @@ impl ResolveSidecarApp {
                     .parent_ids()
                     .map(|pid| {
                         let mut cur = pid.to_string();
-                        while let Some(next) = skipped_parent_map.get(&cur) {
+                        for _ in 0..64 {
+                            let Some(next) = skipped_parent_map.get(&cur) else {
+                                break;
+                            };
                             cur = next.clone();
                         }
                         cur
@@ -1129,7 +1142,7 @@ impl ResolveSidecarApp {
         } else {
             self.setup_editor_handle.trim().to_string()
         };
-        let ticket = tickets::Ticket {
+        let mut ticket = tickets::Ticket {
             id: format!("t-{}", Utc::now().timestamp_millis()),
             category: self.new_ticket_category,
             title: title.clone(),
@@ -1139,7 +1152,22 @@ impl ResolveSidecarApp {
             status: tickets::TicketStatus::Open,
             commit_hash: self.active_head_short_hash(),
             timeline_name: self.active_timeline_name(),
+            github_issue_url: None,
         };
+
+        let mut gh_note = String::new();
+        if self.new_ticket_send_to_github {
+            match tickets::submit_github_issue(&ticket, Some(&self.github_auth.pat_token)) {
+                Ok(url) => {
+                    ticket.github_issue_url = Some(url.clone());
+                    gh_note = format!(" | GitHub Issue: {url}");
+                }
+                Err(err) => {
+                    gh_note = format!(" | GitHub Issue warning: {err}");
+                }
+            }
+        }
+
         self.tickets.insert(0, ticket);
         let msg = format!("ticket({}): {}", self.new_ticket_category.label(), title);
         match tickets::save_and_commit_tickets(&self.repo_path, &self.tickets, &msg) {
@@ -1147,10 +1175,10 @@ impl ResolveSidecarApp {
                 self.new_ticket_title.clear();
                 self.new_ticket_description.clear();
                 self.reload_git_dag();
-                self.status_message = format!("Submitted & committed ticket: {title}");
+                self.status_message = format!("Submitted ticket: {title}{gh_note}");
             }
             Err(err) => {
-                self.status_message = format!("Ticket save error: {err}");
+                self.status_message = format!("Ticket save error: {err}{gh_note}");
             }
         }
     }
@@ -1190,61 +1218,19 @@ impl ResolveSidecarApp {
             return;
         }
         let target_dir = self.repo_path.clone();
-        let dir_has_entries = target_dir
-            .read_dir()
-            .map(|mut it| it.next().is_some())
-            .unwrap_or(false);
-
-        let clone_ok = if !target_dir.exists() || !dir_has_entries {
-            if let Some(parent) = target_dir.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let mut cmd = Command::new("git");
-            cmd.args(["clone", &url]).arg(&target_dir);
-            configure_hidden_command(&mut cmd);
-            cmd.output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+        let pat_opt = if self.github_auth.pat_token.trim().is_empty() {
+            None
         } else {
-            let _ = Command::new("git")
-                .args(["init"])
-                .current_dir(&target_dir)
-                .status();
-            let _ = Command::new("git")
-                .args(["remote", "remove", "origin"])
-                .current_dir(&target_dir)
-                .status();
-            let _ = Command::new("git")
-                .args(["remote", "add", "origin", &url])
-                .current_dir(&target_dir)
-                .status();
-            let fetch_ok = Command::new("git")
-                .args(["fetch", "origin"])
-                .current_dir(&target_dir)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if fetch_ok {
-                let _ = Command::new("git")
-                    .args(["checkout", "-B", "main", "origin/main"])
-                    .current_dir(&target_dir)
-                    .status();
-            }
-            fetch_ok
+            Some(self.github_auth.pat_token.as_str())
         };
-
-        if !clone_ok && Repository::open(&target_dir).is_err() {
-            self.status_message = format!("Failed to clone {url}");
+        if let Err(err) = git_engine::clone_or_connect_repo(
+            &target_dir,
+            &url,
+            pat_opt,
+            &self.setup_editor_handle,
+        ) {
+            self.status_message = format!("Failed to clone {url}: {err}");
             return;
-        }
-
-        let handle = self.setup_editor_handle.trim();
-        if !handle.is_empty() {
-            let mut cfg = Command::new("git");
-            cfg.args(["config", "user.name", handle])
-                .current_dir(&target_dir);
-            configure_hidden_command(&mut cfg);
-            let _ = cfg.status();
         }
 
         git_engine::ensure_gitignore_excludes_restore_otio(&target_dir);
@@ -1255,6 +1241,8 @@ impl ResolveSidecarApp {
             }
         }
         self.needs_repo_setup = false;
+        self.saved_projects = projects::load_saved_projects(&target_dir);
+        self.refresh_z_projects_cache();
         self.reload_git_dag();
         self.status_message = format!("Connected to {url}");
     }
@@ -1292,10 +1280,16 @@ impl ResolveSidecarApp {
         let dest_str = dest_path.to_string_lossy().to_string();
         match otio_engine::rewrite_otio_media_target(&cut_otio_path, local_path, &dest_str) {
             Ok(0) => {
-                self.status_message = format!(
-                    "Copied {} to Z:\\{subfolder}\\ (no matching reference in active cut.otio)",
-                    file_name.to_string_lossy()
+                let fname = file_name.to_string_lossy();
+                eprintln!(
+                    "[Sidecar Media] Staged {fname} to Z:\\{subfolder}\\ (no matching reference in active cut.otio)"
                 );
+                let badge = if subfolder == "Audio" {
+                    "[Staged Audio]"
+                } else {
+                    "[Staged Media]"
+                };
+                self.status_message = format!("{badge} {fname} ready on Z:\\{subfolder}\\");
             }
             Ok(n) => {
                 self.status_message = format!(
@@ -1577,9 +1571,14 @@ impl ResolveSidecarApp {
 
 impl eframe::App for ResolveSidecarApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.pending_initial_load {
+            self.pending_initial_load = false;
+            self.reload_git_dag();
+        }
         self.poll_watcher_events(ctx);
         self.poll_rclone_oauth(ctx);
         self.poll_github_oauth(ctx);
+        self.poll_z_mount(ctx);
 
         if self.last_health_poll.elapsed() >= Duration::from_secs(3) {
             self.last_health_poll = Instant::now();
@@ -1598,12 +1597,14 @@ impl eframe::App for ResolveSidecarApp {
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 740.0])
-        .with_min_inner_size([860.0, 560.0]);
+        .with_min_inner_size([860.0, 560.0])
+        .with_visible(true);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/lanya_icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
         ..Default::default()
     };
     eframe::run_native(

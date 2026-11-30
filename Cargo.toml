@@ -3,6 +3,10 @@ name = "resolve-sidecar"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "lanya"
+path = "src/main.rs"
+
 [dependencies]
 eframe = "0.27"
 git2 = { version = "0.18", default-features = false, features = ["https"] }

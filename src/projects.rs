@@ -78,28 +78,21 @@ pub(crate) fn create_new_project(name: &str, base_dir: &Path) -> Result<SavedPro
         return Err(format!("Project already exists at {}", project_path.display()));
     }
 
+    std::fs::create_dir_all(project_path.join("_Inbox"))
+        .map_err(|e| format!("Failed to create _Inbox dir: {e}"))?;
+    std::fs::create_dir_all(project_path.join("Proxies_720p"))
+        .map_err(|e| format!("Failed to create Proxies_720p dir: {e}"))?;
+    std::fs::create_dir_all(project_path.join("Audio"))
+        .map_err(|e| format!("Failed to create Audio dir: {e}"))?;
     std::fs::create_dir_all(project_path.join("Timelines"))
         .map_err(|e| format!("Failed to create Timelines dir: {e}"))?;
-    std::fs::create_dir_all(project_path.join("_media").join("audio"))
-        .map_err(|e| format!("Failed to create _media/audio dir: {e}"))?;
-    std::fs::create_dir_all(project_path.join("_media").join("video"))
-        .map_err(|e| format!("Failed to create _media/video dir: {e}"))?;
-    std::fs::create_dir_all(project_path.join("Media").join("Audio"))
-        .map_err(|e| format!("Failed to create Media dir: {e}"))?;
-    std::fs::create_dir_all(project_path.join("staging_media").join("screenshots"))
-        .map_err(|e| format!("Failed to create staging_media dir: {e}"))?;
 
-    std::fs::write(project_path.join("_media").join("audio").join(".gitkeep"), "")
-        .map_err(|e| format!("Failed to write _media/audio/.gitkeep: {e}"))?;
-    std::fs::write(project_path.join("_media").join("video").join(".gitkeep"), "")
-        .map_err(|e| format!("Failed to write _media/video/.gitkeep: {e}"))?;
-    std::fs::write(project_path.join("Media").join("Audio").join(".gitkeep"), "")
-        .map_err(|e| format!("Failed to write .gitkeep: {e}"))?;
-    std::fs::write(
-        project_path.join("staging_media").join("screenshots").join(".gitkeep"),
-        "",
-    )
-    .map_err(|e| format!("Failed to write screenshots .gitkeep: {e}"))?;
+    std::fs::write(project_path.join("_Inbox").join(".gitkeep"), "")
+        .map_err(|e| format!("Failed to write _Inbox/.gitkeep: {e}"))?;
+    std::fs::write(project_path.join("Proxies_720p").join(".gitkeep"), "")
+        .map_err(|e| format!("Failed to write Proxies_720p/.gitkeep: {e}"))?;
+    std::fs::write(project_path.join("Audio").join(".gitkeep"), "")
+        .map_err(|e| format!("Failed to write Audio/.gitkeep: {e}"))?;
     std::fs::write(
         project_path.join(".gitignore"),
         "Timelines/Restore_*.otio\nTimelines/*.otio.tmp\nTimelines/*.signal\n",

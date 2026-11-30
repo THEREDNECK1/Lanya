@@ -8,6 +8,13 @@ pub enum AppView {
     HomeProjects,
     MediaPipeline,
     Timeline,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    GoogleDrive,
+    GitHub,
 }
 
 impl AppView {
@@ -22,6 +29,7 @@ impl AppView {
             AppView::HomeProjects => "Home / Projects",
             AppView::MediaPipeline => "Media Pipeline",
             AppView::Timeline => "Timeline",
+            AppView::Settings => "Settings",
         }
     }
 }
@@ -71,6 +79,7 @@ impl ResolveSidecarApp {
             return;
         }
         self.repo_path = project_path.clone();
+        self.ingest_watch_folder = self.repo_path.join("_Inbox").to_string_lossy().to_string();
         self.needs_repo_setup = !self.repo_path.join(".git").exists();
         if !self.needs_repo_setup {
             git_engine::ensure_gitignore_excludes_restore_otio(&self.repo_path);
@@ -91,31 +100,69 @@ impl ResolveSidecarApp {
             }
         }
         projects::save_projects_list(&self.saved_projects);
+        self.refresh_z_projects_cache();
         self.current_view = AppView::Timeline;
+        self.launch_transcode_worker();
         self.status_message = format!("Opened project: {}", project_path.display());
     }
 
-    pub(crate) fn scan_z_projects(&self) -> Vec<projects::SavedProject> {
+    pub(crate) fn refresh_z_projects_cache(&mut self) {
         let mut list = self.saved_projects.clone();
         let z_projects_dir = Path::new(r"Z:\Projects");
-        if let Ok(entries) = std::fs::read_dir(z_projects_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() && !list.iter().any(|p| p.path == path) {
-                    let name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Project")
-                        .to_string();
-                    list.push(projects::SavedProject {
-                        name,
-                        path,
-                        last_opened: "Z:\\Projects".to_string(),
-                    });
+        if z_projects_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(z_projects_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() && !list.iter().any(|p| p.path == path) {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Project")
+                            .to_string();
+                        list.push(projects::SavedProject {
+                            name,
+                            path,
+                            last_opened: "Z:\\Projects".to_string(),
+                        });
+                    }
                 }
             }
         }
-        list
+        self.z_projects_cache = list;
+    }
+
+    pub(crate) fn poll_z_mount(&mut self, ctx: &eframe::egui::Context) {
+        let Some(ref rx) = self.z_mount_rx else {
+            return;
+        };
+        if let Ok(res) = rx.try_recv() {
+            self.z_mount_rx = None;
+            match res {
+                Ok(child_opt) => {
+                    if let Some(child) = child_opt {
+                        self.rclone_handle = Some(child);
+                    }
+                    self.z_drive_connected = crate::mount_engine::is_z_mounted();
+                    if self.z_drive_connected {
+                        self.refresh_z_projects_cache();
+                        self.reload_git_dag();
+                        self.status_message = "Mounted Z:\\ via rclone WebDAV".to_string();
+                    }
+                }
+                Err(err) => {
+                    self.z_drive_connected = crate::mount_engine::is_z_mounted();
+                    self.status_message = format!("Z:\\ mount skipped: {err}");
+                }
+            }
+            if !self.is_transcode_worker_running() {
+                self.launch_transcode_worker();
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn scan_z_projects(&self) -> Vec<projects::SavedProject> {
+        self.z_projects_cache.clone()
     }
 
     pub(crate) fn create_and_open_project(&mut self) {
@@ -134,6 +181,43 @@ impl ResolveSidecarApp {
                 self.status_message = format!("Create project error: {err}");
             }
         }
+    }
+
+    pub(crate) fn delete_project(&mut self, project_path: &Path) {
+        let proj_name = project_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Project")
+            .to_string();
+
+        let was_active = self.repo_path == project_path;
+        if was_active {
+            self.timeline_watcher = None;
+            self.event_rx = None;
+        }
+
+        if project_path.exists() {
+            if let Err(err) = std::fs::remove_dir_all(project_path) {
+                self.status_message = format!("Failed to delete '{}': {err}", proj_name);
+                return;
+            }
+        }
+
+        self.saved_projects.retain(|p| p.path != project_path);
+        projects::save_projects_list(&self.saved_projects);
+        self.refresh_z_projects_cache();
+
+        if was_active {
+            if let Some(next_proj) = self.saved_projects.first().cloned() {
+                self.switch_project(next_proj.path);
+            } else {
+                self.commits.clear();
+                self.selected_commit_oid = None;
+                self.selected_commit_changes.clear();
+                self.needs_repo_setup = true;
+            }
+        }
+        self.status_message = format!("Deleted project: {proj_name}");
     }
 
     pub(crate) fn disconnect_z_drive(&mut self) {
@@ -352,39 +436,41 @@ impl ResolveSidecarApp {
         }
     }
 
-    pub(crate) fn verify_pipeline_folders(&self) -> Vec<(&'static str, bool)> {
-        [
-            r"Z:\_Inbox",
-            r"Z:\Proxies_720p",
-            r"Z:\Audio",
-            r"Z:\Timelines",
-        ]
-        .into_iter()
-        .map(|p| (p, Path::new(p).is_dir()))
-        .collect()
+    pub(crate) fn verify_pipeline_folders(&self) -> Vec<(String, bool)> {
+        ["_Inbox", "Proxies_720p", "Audio", "Timelines"]
+            .into_iter()
+            .map(|sub| {
+                let full = self.repo_path.join(sub);
+                (full.to_string_lossy().to_string(), full.is_dir())
+            })
+            .collect()
     }
 
     pub(crate) fn scaffold_repair_pipeline_folders(&mut self) {
-        if !Path::new(r"Z:\").exists() {
-            self.status_message = "Cannot scaffold folders: Z:\\ is disconnected.".to_string();
+        if !self.repo_path.exists() {
+            self.status_message = format!(
+                "Cannot scaffold folders: {} does not exist.",
+                self.repo_path.display()
+            );
             return;
         }
         let mut created = 0usize;
-        for folder in [
-            r"Z:\_Inbox",
-            r"Z:\Proxies_720p",
-            r"Z:\Audio",
-            r"Z:\Timelines",
-        ] {
-            let p = Path::new(folder);
-            if !p.is_dir() && std::fs::create_dir_all(p).is_ok() {
+        for sub in ["_Inbox", "Proxies_720p", "Audio", "Timelines"] {
+            let p = self.repo_path.join(sub);
+            if !p.is_dir() && std::fs::create_dir_all(&p).is_ok() {
                 created += 1;
             }
         }
         self.status_message = if created == 0 {
-            "All Z:\\ pipeline folders verified.".to_string()
+            format!(
+                "All pipeline folders verified under {}.",
+                self.repo_path.display()
+            )
         } else {
-            format!("Repaired/created {created} pipeline folder(s) on Z:\\.")
+            format!(
+                "Repaired/created {created} folder(s) under {}.",
+                self.repo_path.display()
+            )
         };
     }
 
@@ -420,19 +506,13 @@ impl ResolveSidecarApp {
         let profile = if is_audio {
             "Audio Passthrough".to_string()
         } else {
-            "hevc_amf 720p 60fps".to_string()
+            self.transcode_settings.preset_badge()
         };
 
-        let dest_root = if Path::new(r"Z:\").exists() {
-            if is_audio {
-                PathBuf::from(r"Z:\Audio")
-            } else {
-                PathBuf::from(self.ingest_watch_folder.trim())
-            }
+        let dest_root = if is_audio {
+            self.repo_path.join("Audio")
         } else {
-            self.repo_path
-                .join("_media")
-                .join(if is_audio { "audio" } else { "video" })
+            PathBuf::from(self.ingest_watch_folder.trim())
         };
         let dest_path = dest_root.join(&filename);
         let mut job = IngestJob {
@@ -453,6 +533,9 @@ impl ResolveSidecarApp {
             Ok(_) => {
                 job.status = IngestStatus::Staged;
                 self.status_message = format!("Staged {filename} -> {}", dest_path.display());
+                if !is_audio && !self.is_transcode_worker_running() {
+                    self.launch_transcode_worker();
+                }
             }
             Err(err) => {
                 job.status = IngestStatus::Error(err.to_string());
@@ -471,44 +554,23 @@ impl ResolveSidecarApp {
     }
 
     pub(crate) fn launch_transcode_worker(&mut self) {
-        if self.is_transcode_worker_running() {
-            self.status_message = "Transcode worker is already running.".to_string();
-            return;
+        if let Some(mut old) = self.transcode_worker_handle.take() {
+            let _ = old.kill();
+            let _ = old.wait();
         }
-        let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push(
-                    dir.join("pipeline")
-                        .join("ai-ingestor")
-                        .join("interactive_transcode_worker.py"),
-                );
-            }
-        }
-        candidates.push(
-            PathBuf::from("pipeline")
-                .join("ai-ingestor")
-                .join("interactive_transcode_worker.py"),
-        );
-
-        let Some(script) = candidates.into_iter().find(|p| p.is_file()) else {
-            self.status_message = "interactive_transcode_worker.py not found.".to_string();
-            return;
-        };
-
-        let mut cmd = Command::new("python");
-        cmd.arg(&script);
-        if let Some(parent) = script.parent() {
-            cmd.current_dir(parent);
-        }
-        crate::configure_hidden_command(&mut cmd);
-        match cmd.spawn() {
+        match crate::transcode::spawn_transcode_worker(&self.repo_path, &self.transcode_settings) {
             Ok(child) => {
                 self.transcode_worker_handle = Some(child);
-                self.status_message = "Launched interactive_transcode_worker.py".to_string();
+                let msg = format!(
+                    "Transcode worker active ({})",
+                    self.transcode_settings.preset_badge()
+                );
+                crate::transcode::send_windows_toast("Lanya Worker Started", &msg);
+                self.status_message = msg;
             }
             Err(err) => {
-                self.status_message = format!("Failed to launch transcode worker: {err}");
+                crate::transcode::send_windows_toast("Lanya Worker Error", &err);
+                self.status_message = err;
             }
         }
     }

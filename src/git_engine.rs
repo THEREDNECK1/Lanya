@@ -527,8 +527,29 @@ pub enum RemoteSyncState {
     Behind(usize),
 }
 
+fn find_git_binary() -> std::path::PathBuf {
+    let mut candidates = vec![
+        std::path::PathBuf::from(r"C:\Program Files\Git\cmd\git.exe"),
+        std::path::PathBuf::from(r"C:\Program Files\Git\bin\git.exe"),
+        std::path::PathBuf::from(r"C:\Program Files (x86)\Git\cmd\git.exe"),
+    ];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(local)
+                .join("Programs")
+                .join("Git")
+                .join("cmd")
+                .join("git.exe"),
+        );
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return found;
+    }
+    std::path::PathBuf::from("git")
+}
+
 fn hidden_git_command(repo_path: &Path, args: &[&str]) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = std::process::Command::new(find_git_binary());
     cmd.current_dir(repo_path).args(args);
     #[cfg(windows)]
     {
@@ -617,14 +638,38 @@ pub fn pull_latest_main(repo_path: &Path) -> Result<String, String> {
         .and_then(|h| h.shorthand().map(|s| s == "main"))
         .unwrap_or(false);
     if !on_main {
-        let _ = hidden_git_command(repo_path, &["checkout", "main"]).output();
+        if repo.find_reference("refs/heads/main").is_ok() {
+            repo.set_head("refs/heads/main")
+                .map_err(|e| format!("Failed to switch HEAD to main: {e}"))?;
+            repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+                .map_err(|e| format!("Failed to checkout main: {e}"))?;
+        }
     }
 
-    let ff_out = hidden_git_command(repo_path, &["merge", "--ff-only", "origin/main"])
-        .output()
-        .map_err(|e| format!("git merge --ff-only failed: {e}"))?;
-    if ff_out.status.success() {
-        return Ok(String::from_utf8_lossy(&ff_out.stdout).trim().to_string());
+    // Try native git2 fast-forward merge from refs/remotes/origin/main first (no git.exe needed)
+    if let Ok(remote_ref) = repo.find_reference("refs/remotes/origin/main") {
+        if let Some(remote_oid) = remote_ref.target() {
+            if let Ok(annotated) = repo.find_annotated_commit(remote_oid) {
+                if let Ok((analysis, _)) = repo.merge_analysis(&[&annotated]) {
+                    if analysis.is_up_to_date() {
+                        return Ok("Already up to date.".to_string());
+                    }
+                    if analysis.is_fast_forward() {
+                        let mut main_ref = repo
+                            .find_reference("refs/heads/main")
+                            .map_err(|e| format!("Missing refs/heads/main: {e}"))?;
+                        main_ref
+                            .set_target(remote_oid, "Fast-Forward to origin/main")
+                            .map_err(|e| format!("Failed to advance main: {e}"))?;
+                        repo.set_head("refs/heads/main")
+                            .map_err(|e| format!("Failed to set HEAD to main: {e}"))?;
+                        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+                            .map_err(|e| format!("Failed to checkout updated main: {e}"))?;
+                        return Ok("Fast-forwarded main to origin/main".to_string());
+                    }
+                }
+            }
+        }
     }
 
     let pull_out = hidden_git_command(repo_path, &["pull", "--no-edit", "origin", "main"])
@@ -640,6 +685,129 @@ pub fn pull_latest_main(repo_path: &Path) -> Result<String, String> {
             stderr
         })
     }
+}
+
+pub fn clone_or_connect_repo(
+    target_dir: &Path,
+    url: &str,
+    pat_token: Option<&str>,
+    editor_handle: &str,
+) -> Result<(), String> {
+    let dir_has_entries = target_dir
+        .read_dir()
+        .map(|mut it| it.next().is_some())
+        .unwrap_or(false);
+
+    let pat_owned = pat_token.map(|s| s.trim().to_string()).unwrap_or_default();
+    let make_fetch_opts = || {
+        let mut cb = git2::RemoteCallbacks::new();
+        let tok = pat_owned.clone();
+        cb.credentials(move |_url, username_from_url, allowed| {
+            if !tok.is_empty() && allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
+                return git2::Cred::userpass_plaintext(
+                    username_from_url.unwrap_or("x-access-token"),
+                    &tok,
+                );
+            }
+            if allowed.contains(git2::CredentialType::DEFAULT) {
+                return git2::Cred::default();
+            }
+            Err(git2::Error::from_str("No credentials available"))
+        });
+        let mut fo = git2::FetchOptions::new();
+        fo.remote_callbacks(cb);
+        fo
+    };
+
+    let git2_res: Result<(), String> = if !target_dir.exists() || !dir_has_entries {
+        if let Some(parent) = target_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut builder = git2::build::RepoBuilder::new();
+        builder.fetch_options(make_fetch_opts());
+        builder
+            .clone(url, target_dir)
+            .map(|_| ())
+            .map_err(|e| format!("{e}"))
+    } else {
+        let repo = Repository::init(target_dir).map_err(|e| format!("git init: {e}"))?;
+        if repo.find_remote("origin").is_ok() {
+            let _ = repo.remote_set_url("origin", url);
+        } else {
+            repo.remote("origin", url)
+                .map_err(|e| format!("remote add: {e}"))?;
+        }
+        let mut remote = repo
+            .find_remote("origin")
+            .map_err(|e| format!("find remote: {e}"))?;
+        let mut fo = make_fetch_opts();
+        remote
+            .fetch(&["refs/heads/*:refs/remotes/origin/*"], Some(&mut fo), None)
+            .map_err(|e| format!("fetch: {e}"))?;
+
+        let target_ref = repo
+            .find_reference("refs/remotes/origin/main")
+            .or_else(|_| repo.find_reference("refs/remotes/origin/master"))
+            .map_err(|_| "No origin/main or origin/master branch found".to_string())?;
+        let oid = target_ref
+            .target()
+            .ok_or_else(|| "Remote branch has no target OID".to_string())?;
+        let commit = repo
+            .find_commit(oid)
+            .map_err(|e| format!("find_commit: {e}"))?;
+        repo.branch("main", &commit, true)
+            .map_err(|e| format!("create main branch: {e}"))?;
+        repo.set_head("refs/heads/main")
+            .map_err(|e| format!("set_head: {e}"))?;
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .map_err(|e| format!("checkout: {e}"))?;
+        Ok(())
+    };
+
+    if let Err(git2_err) = git2_res {
+        // Fallback to git.exe (resolved via find_git_binary) for credential-manager private repos
+        let cli_res = if !target_dir.exists() || !dir_has_entries {
+            let parent = target_dir.parent().unwrap_or_else(|| Path::new("."));
+            let mut cmd = hidden_git_command(parent, &["clone", url]);
+            cmd.arg(target_dir);
+            cmd.output()
+        } else {
+            let _ = hidden_git_command(target_dir, &["init"]).output();
+            let _ = hidden_git_command(target_dir, &["remote", "remove", "origin"]).output();
+            let _ = hidden_git_command(target_dir, &["remote", "add", "origin", url]).output();
+            let out = hidden_git_command(target_dir, &["fetch", "origin"]).output();
+            if out.as_ref().is_ok_and(|o| o.status.success()) {
+                let _ = hidden_git_command(target_dir, &["checkout", "-B", "main", "origin/main"])
+                    .output();
+            }
+            out
+        };
+        match cli_res {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    git2_err
+                } else {
+                    stderr
+                });
+            }
+            Err(_) => {
+                return Err(git2_err);
+            }
+        }
+    }
+
+    let handle = editor_handle.trim();
+    if !handle.is_empty() {
+        if let Ok(repo) = Repository::open(target_dir) {
+            if let Ok(mut cfg) = repo.config() {
+                let _ = cfg.set_str("user.name", handle);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 pub fn push_main_to_origin(repo_path: &Path) -> Result<(), String> {

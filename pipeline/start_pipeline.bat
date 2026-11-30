@@ -13,4 +13,4 @@ net use Z: http://127.0.0.1:8080/ /persistent:no >nul
 echo [*] Launching Interactive Tray Worker...
 cd /d "%~dp0"
 python ai-ingestor\interactive_transcode_worker.py
-pause
+

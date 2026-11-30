@@ -50,7 +50,7 @@
         <File
           Id='lanya.exe'
           Name='lanya.exe'
-          Source='target\release\resolve-sidecar.exe'
+          Source='target\release\lanya.exe'
           KeyPath='yes'>
           <Shortcut
             Id='ApplicationStartMenuShortcut'
@@ -61,6 +61,13 @@
             WorkingDirectory='APPLICATIONROOTDIRECTORY'
             Advertise='yes' />
         </File>
+      </Component>
+      <Component Id='RcloneExecutable' Guid='*'>
+        <File
+          Id='rclone.exe'
+          Name='rclone.exe'
+          Source='bin\rclone.exe'
+          KeyPath='yes' />
       </Component>
     </DirectoryRef>
 
@@ -114,6 +121,7 @@
     <!-- Feature Map -->
     <Feature Id='MainFeature' Title='Lanya' Level='1'>
       <ComponentRef Id='MainExecutable' />
+      <ComponentRef Id='RcloneExecutable' />
       <ComponentRef Id='PipelineBat' />
       <ComponentRef Id='TranscodeWorkerPy' />
       <ComponentRef Id='SidecarUtilityPy' />

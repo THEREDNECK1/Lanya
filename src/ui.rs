@@ -507,6 +507,24 @@ fn draw_nav_icon(painter: &egui::Painter, center: egui::Pos2, view: AppView, col
             painter.circle_filled(p_bot, 1.8_f32, color);
             painter.circle_filled(p_right, 1.8_f32, color);
         }
+        AppView::Settings => {
+            draw_gear_icon(painter, center, color);
+        }
+    }
+}
+
+fn draw_gear_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let r_inner = 2.4_f32;
+    let r_ring = 4.5_f32;
+    let r_tooth = 6.3_f32;
+    painter.circle_stroke(center, r_inner, Stroke::new(1.3_f32, color));
+    painter.circle_stroke(center, r_ring, Stroke::new(1.4_f32, color));
+    for i in 0..8 {
+        let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let (s, c) = ang.sin_cos();
+        let p0 = egui::pos2(center.x + c * (r_ring - 0.3), center.y + s * (r_ring - 0.3));
+        let p1 = egui::pos2(center.x + c * r_tooth, center.y + s * r_tooth);
+        painter.line_segment([p0, p1], Stroke::new(1.8_f32, color));
     }
 }
 
@@ -611,6 +629,35 @@ fn draw_nav_icon(painter: &egui::Painter, center: egui::Pos2, view: AppView, col
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let is_settings = app.current_view == AppView::Settings;
+                    let (gear_rect, gear_resp) =
+                        ui.allocate_exact_size(Vec2::new(22.0_f32, 18.0_f32), egui::Sense::click());
+                    let gear_bg = if is_settings {
+                        BG_ELEVATED
+                    } else if gear_resp.hovered() {
+                        Color32::from_rgb(34, 34, 42)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter()
+                        .rect_filled(gear_rect, Rounding::same(4.0_f32), gear_bg);
+                    let gear_col = if is_settings {
+                        ACCENT_CYAN
+                    } else if gear_resp.hovered() {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    draw_gear_icon(ui.painter(), gear_rect.center(), gear_col);
+                    if gear_resp.on_hover_text("Settings").clicked() {
+                        app.current_view = if is_settings {
+                            AppView::HomeProjects
+                        } else {
+                            AppView::Settings
+                        };
+                    }
+                    ui.add_space(6.0_f32);
+
                     if let Ok(ai_guard) = app.ai_model_state.lock() {
                         let (ai_text, ai_color) = match *ai_guard {
                             crate::ai_engine::AiModelState::Downloading => {
@@ -735,6 +782,55 @@ fn draw_nav_icon(painter: &egui::Painter, center: egui::Pos2, view: AppView, col
         }
     }
 
+    if let Some(target_proj) = app.confirm_delete_project.clone() {
+        let mut open = true;
+        let mut close_modal = false;
+        egui::Window::new("Delete Project")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(400.0_f32, 130.0_f32))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Delete '{}'?", target_proj.name))
+                        .strong()
+                        .size(13.0_f32)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0_f32);
+                ui.label(
+                    RichText::new(format!(
+                        "This removes the project folder at {} from disk.",
+                        target_proj.path.display()
+                    ))
+                    .size(11.0_f32)
+                    .color(TEXT_SECONDARY),
+                );
+                ui.add_space(12.0_f32);
+                ui.horizontal(|ui| {
+                    let del_btn = egui::Button::new(
+                        RichText::new("Delete Project")
+                            .strong()
+                            .size(11.5_f32)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_RED)
+                    .rounding(Rounding::same(5.0_f32));
+                    if ui.add(del_btn).clicked() {
+                        app.delete_project(&target_proj.path);
+                        close_modal = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+        if !open || close_modal {
+            app.confirm_delete_project = None;
+        }
+    }
+
     egui::CentralPanel::default()
         .frame(
             Frame::none()
@@ -754,6 +850,7 @@ fn draw_nav_icon(painter: &egui::Painter, center: egui::Pos2, view: AppView, col
                         render_workspace_view(app, ui);
                     }
                 }
+                AppView::Settings => render_settings_view(app, ui),
             }
         });
 }
@@ -893,6 +990,21 @@ fn render_home_projects_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
+                                                    let del_btn = egui::Button::new(
+                                                        RichText::new("Delete")
+                                                            .size(10.5_f32)
+                                                            .color(ACCENT_RED),
+                                                    )
+                                                    .fill(BG_SURFACE)
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        ACCENT_RED.linear_multiply(0.45_f32),
+                                                    ))
+                                                    .rounding(Rounding::same(4.0_f32));
+                                                    if ui.add(del_btn).clicked() {
+                                                        app.confirm_delete_project = Some(proj.clone());
+                                                    }
+
                                                     let open_btn = egui::Button::new(
                                                         RichText::new(if is_active {
                                                             "Active"
@@ -922,327 +1034,492 @@ fn render_home_projects_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
                     });
                 });
 
-                // Right Column: GitHub Collaboration & Identity
+                // Right Column: Accounts & Setup Shortcuts (full config in Settings)
                 surface_card()
                     .show(&mut cols[1], |ui| {
                         ui.label(
-                            RichText::new("GITHUB COLLABORATION & IDENTITY")
+                            RichText::new("CONNECTED ACCOUNTS & SETUP")
                                 .strong()
                                 .size(11.5_f32)
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(10.0_f32);
 
-                        ui.label(RichText::new("Editor Name").strong().size(11.0_f32).color(TEXT_SECONDARY));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.github_auth.editor_name)
-                                .desired_width(ui.available_width()),
-                        );
-                        ui.add_space(8.0_f32);
-
-                        ui.label(RichText::new("Editor Email").strong().size(11.0_f32).color(TEXT_SECONDARY));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.github_auth.editor_email)
-                                .desired_width(ui.available_width()),
-                        );
-                        ui.add_space(8.0_f32);
-
-                        ui.label(RichText::new("Remote Origin URL").strong().size(11.0_f32).color(TEXT_SECONDARY));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.github_auth.remote_url)
-                                .desired_width(ui.available_width()),
-                        );
-                        ui.add_space(8.0_f32);
-
-                        ui.label(
-                            RichText::new("GitHub Personal Access Token (PAT, optional)")
-                                .strong()
-                                .size(11.0_f32)
-                                .color(TEXT_SECONDARY),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.github_auth.pat_token)
-                                .password(true)
-                                .desired_width(ui.available_width()),
-                        );
-                        ui.add_space(8.0_f32);
-
-                        let adv_label = if app.github_auth.show_advanced {
-                            "v Advanced Settings (OAuth App)"
-                        } else {
-                            "> Advanced Settings (OAuth App)"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(adv_label)
-                                        .size(10.0_f32)
-                                        .color(TEXT_MUTED),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            app.github_auth.show_advanced = !app.github_auth.show_advanced;
-                        }
-
-                        if app.github_auth.show_advanced {
-                            ui.add_space(4.0_f32);
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("GitHub OAuth Client ID")
-                                            .strong()
-                                            .size(10.5_f32)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.github_auth.oauth_client_id)
-                                            .hint_text("Ov23li...")
-                                            .desired_width(210.0_f32),
-                                    );
-                                });
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("OAuth Client Secret")
-                                            .strong()
-                                            .size(10.5_f32)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut app.github_auth.oauth_client_secret)
-                                            .password(true)
-                                            .desired_width(210.0_f32),
-                                    );
+                        Frame::none()
+                            .fill(BG_ELEVATED)
+                            .rounding(Rounding::same(6.0_f32))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .inner_margin(Margin::same(10.0_f32))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("Google Drive (rclone)")
+                                                .strong()
+                                                .size(12.0_f32)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        let (st_txt, st_col) = if app.rclone_remote_authenticated {
+                                            (
+                                                format!(
+                                                    "\u{25cf} Authenticated ({})",
+                                                    app.storage_remote_name.trim()
+                                                ),
+                                                Color32::from_rgb(74, 222, 128),
+                                            )
+                                        } else {
+                                            ("\u{25cb} Not Authenticated".to_string(), ACCENT_AMBER)
+                                        };
+                                        ui.label(RichText::new(st_txt).monospace().size(10.5_f32).color(st_col));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.button("Configure").clicked() {
+                                            app.settings_tab = crate::app::SettingsTab::GoogleDrive;
+                                            app.current_view = AppView::Settings;
+                                        }
+                                    });
                                 });
                             });
-                            ui.label(
-                                RichText::new("OAuth Redirect URI: http://127.0.0.1:8088/callback")
-                                    .monospace()
-                                    .size(9.5_f32)
-                                    .color(TEXT_MUTED),
-                            );
-                        }
-                        ui.add_space(12.0_f32);
 
-                        ui.horizontal_wrapped(|ui| {
-                            if render_google_sign_in_button(ui, !app.github_oauth_in_progress)
-                                .clicked()
-                            {
-                                app.start_github_oauth();
-                            }
+                        ui.add_space(8.0_f32);
 
-                            let save_btn = egui::Button::new(
-                                RichText::new("Save Settings")
-                                    .strong()
-                                    .size(11.0_f32)
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(ACCENT_TEAL_BTN)
-                            .rounding(Rounding::same(4.0_f32));
-                            if ui.add(save_btn).clicked() {
-                                app.save_github_collab_settings();
-                            }
-
-                            let verify_btn = egui::Button::new(
-                                RichText::new("Verify Auth")
-                                    .strong()
-                                    .size(11.0_f32)
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(ACCENT_CYAN_DARK)
-                            .rounding(Rounding::same(4.0_f32));
-                            if ui.add(verify_btn).clicked() {
-                                app.verify_github_auth();
-                            }
-                        });
-
-                        ui.add_space(4.0_f32);
-                        ui.label(
-                            RichText::new("Opens GitHub in your browser (supports GitHub or Continue with Google).")
-                                .size(10.0_f32)
-                                .color(TEXT_MUTED),
-                        );
-
-                        if app.github_oauth_in_progress {
-                            ui.add_space(6.0_f32);
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new(
-                                        "Listening on http://127.0.0.1:8088/callback...",
-                                    )
-                                    .size(10.5_f32)
-                                    .color(ACCENT_AMBER),
-                                );
+                        Frame::none()
+                            .fill(BG_ELEVATED)
+                            .rounding(Rounding::same(6.0_f32))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .inner_margin(Margin::same(10.0_f32))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("GitHub Collaboration")
+                                                .strong()
+                                                .size(12.0_f32)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        let (gh_txt, gh_col) = if app.github_auth.auth_verified {
+                                            (
+                                                format!("\u{25cf} {} ({})", app.github_auth.editor_name, app.github_auth.auth_status_note),
+                                                Color32::from_rgb(74, 222, 128),
+                                            )
+                                        } else {
+                                            (
+                                                format!("\u{25cb} {} (Sign-in / PAT in Settings)", app.github_auth.editor_name),
+                                                TEXT_SECONDARY,
+                                            )
+                                        };
+                                        ui.label(RichText::new(gh_txt).monospace().size(10.5_f32).color(gh_col));
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.button("Configure").clicked() {
+                                            app.settings_tab = crate::app::SettingsTab::GitHub;
+                                            app.current_view = AppView::Settings;
+                                        }
+                                    });
+                                });
                             });
-                        } else if !app.github_auth.auth_status_note.is_empty() {
-                            ui.add_space(8.0_f32);
-                            let note_color = if app.github_auth.auth_verified {
-                                Color32::from_rgb(74, 222, 128)
-                            } else {
-                                ACCENT_AMBER
-                            };
-                            ui.label(
-                                RichText::new(&app.github_auth.auth_status_note)
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .color(note_color),
-                            );
-                        }
                     });
             });
         });
+}
+
+fn render_settings_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
+    ScrollArea::vertical()
+        .id_source("settings_view_scroll")
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("SETTINGS")
+                        .strong()
+                        .size(13.0_f32)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(16.0_f32);
+                for (tab, label) in [
+                    (crate::app::SettingsTab::GoogleDrive, "Google Drive Setup"),
+                    (crate::app::SettingsTab::GitHub, "GitHub Setup"),
+                ] {
+                    let active = app.settings_tab == tab;
+                    let est_w = 24.0_f32 + (label.len() as f32 * 6.8_f32);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(est_w, 28.0_f32), egui::Sense::click());
+                    let bg = if active {
+                        BG_ELEVATED
+                    } else if resp.hovered() {
+                        Color32::from_rgb(26, 26, 32)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, Rounding::same(6.0_f32), bg);
+                    if active {
+                        painter.rect_stroke(
+                            rect,
+                            Rounding::same(6.0_f32),
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        );
+                        painter.line_segment(
+                            [
+                                egui::pos2(rect.left() + 8.0, rect.bottom() - 1.5),
+                                egui::pos2(rect.right() - 8.0, rect.bottom() - 1.5),
+                            ],
+                            Stroke::new(2.0_f32, ACCENT_CYAN),
+                        );
+                    }
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(11.5_f32),
+                        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                    );
+                    if resp.clicked() {
+                        app.settings_tab = tab;
+                    }
+                }
+            });
+            ui.add_space(12.0_f32);
+
+            match app.settings_tab {
+                crate::app::SettingsTab::GoogleDrive => render_settings_google_drive_tab(app, ui),
+                crate::app::SettingsTab::GitHub => render_settings_github_tab(app, ui),
+            }
+        });
+}
+
+fn render_settings_google_drive_tab(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
+    surface_card().show(ui, |ui| {
+        ui.set_max_width(680.0_f32);
+        ui.label(
+            RichText::new("GOOGLE DRIVE SETUP (RCLONE WEBDAV)")
+                .strong()
+                .size(12.0_f32)
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(10.0_f32);
+
+        ui.label(
+            RichText::new("ACCOUNT AUTHORIZATION")
+                .strong()
+                .size(10.0_f32)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(4.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            if app.rclone_remote_authenticated {
+                ui.label(
+                    RichText::new(format!(
+                        "\u{25cf} Authenticated ({})",
+                        app.storage_remote_name.trim()
+                    ))
+                    .monospace()
+                    .strong()
+                    .size(11.5_f32)
+                    .color(Color32::from_rgb(74, 222, 128)),
+                );
+            } else {
+                ui.label(
+                    RichText::new("\u{25cb} Not Authenticated")
+                        .monospace()
+                        .strong()
+                        .size(11.5_f32)
+                        .color(ACCENT_AMBER),
+                );
+            }
+            ui.add_space(10.0_f32);
+            if render_google_sign_in_button(ui, !app.rclone_oauth_in_progress).clicked() {
+                app.start_google_drive_oauth();
+            }
+
+            if app.rclone_oauth_in_progress {
+                ui.add_space(8.0_f32);
+                ui.spinner();
+                ui.label(
+                    RichText::new("Waiting for browser authorization...")
+                        .size(10.5_f32)
+                        .color(ACCENT_AMBER),
+                );
+            }
+        });
+        ui.add_space(8.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Remote Name:").size(11.0_f32).color(TEXT_SECONDARY));
+            let remote_resp = ui.add(
+                egui::TextEdit::singleline(&mut app.storage_remote_name)
+                    .desired_width(130.0_f32),
+            );
+            if remote_resp.changed() {
+                app.check_rclone_remote_auth();
+            }
+            ui.add_space(10.0_f32);
+            ui.label(
+                RichText::new("Cloud Subfolder Path:")
+                    .size(11.0_f32)
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut app.storage_remote_subfolder)
+                    .desired_width(220.0_f32),
+            );
+        });
+
+        ui.add_space(12.0_f32);
+        ui.separator();
+        ui.add_space(10.0_f32);
+
+        ui.label(
+            RichText::new("VIRTUAL MOUNT CONTROLS")
+                .strong()
+                .size(10.0_f32)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(4.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            let (label, color) = if app.z_drive_connected {
+                ("\u{25cf} Z: Connected", Color32::from_rgb(74, 222, 128))
+            } else {
+                ("\u{25cf} Z: Disconnected", ACCENT_AMBER)
+            };
+            ui.label(RichText::new(label).monospace().strong().size(12.0_f32).color(color));
+            ui.add_space(12.0_f32);
+            ui.label(RichText::new("Drive:").size(11.0_f32).color(TEXT_SECONDARY));
+            egui::ComboBox::from_id_source("settings_drive_letter_combo")
+                .selected_text(&app.storage_drive_letter)
+                .width(64.0_f32)
+                .show_ui(ui, |ui| {
+                    for d in ["Z:", "Y:", "X:"] {
+                        ui.selectable_value(&mut app.storage_drive_letter, d.to_string(), d);
+                    }
+                });
+
+            let can_remount = app.rclone_remote_authenticated || app.z_drive_connected;
+            let remount_btn = egui::Button::new(
+                RichText::new("Remount")
+                    .strong()
+                    .size(11.0_f32)
+                    .color(Color32::WHITE),
+            )
+            .fill(if can_remount {
+                ACCENT_CYAN_DARK
+            } else {
+                BG_ELEVATED
+            })
+            .rounding(Rounding::same(4.0_f32));
+            if ui.add_enabled(can_remount, remount_btn).clicked() {
+                app.remount_z_drive();
+            }
+
+            let disc_btn = egui::Button::new(
+                RichText::new("Disconnect")
+                    .strong()
+                    .size(11.0_f32)
+                    .color(ACCENT_RED),
+            )
+            .fill(BG_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, ACCENT_RED.linear_multiply(0.55_f32)))
+            .rounding(Rounding::same(4.0_f32));
+            if ui.add(disc_btn).clicked() {
+                app.disconnect_z_drive();
+            }
+        });
+    });
+}
+
+fn render_settings_github_tab(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
+    surface_card().show(ui, |ui| {
+        ui.set_max_width(680.0_f32);
+        ui.label(
+            RichText::new("GITHUB SETUP & COLLABORATION IDENTITY")
+                .strong()
+                .size(12.0_f32)
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(10.0_f32);
+
+        ui.label(RichText::new("Editor Name").strong().size(11.0_f32).color(TEXT_SECONDARY));
+        ui.add(
+            egui::TextEdit::singleline(&mut app.github_auth.editor_name)
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(8.0_f32);
+
+        ui.label(RichText::new("Editor Email").strong().size(11.0_f32).color(TEXT_SECONDARY));
+        ui.add(
+            egui::TextEdit::singleline(&mut app.github_auth.editor_email)
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(8.0_f32);
+
+        ui.label(RichText::new("Remote Origin URL").strong().size(11.0_f32).color(TEXT_SECONDARY));
+        ui.add(
+            egui::TextEdit::singleline(&mut app.github_auth.remote_url)
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(8.0_f32);
+
+        ui.label(
+            RichText::new("GitHub Personal Access Token (PAT, optional)")
+                .strong()
+                .size(11.0_f32)
+                .color(TEXT_SECONDARY),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut app.github_auth.pat_token)
+                .password(true)
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(8.0_f32);
+
+        let adv_label = if app.github_auth.show_advanced {
+            "v Advanced Settings (OAuth App)"
+        } else {
+            "> Advanced Settings (OAuth App)"
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(adv_label).size(10.0_f32).color(TEXT_MUTED))
+                    .frame(false),
+            )
+            .clicked()
+        {
+            app.github_auth.show_advanced = !app.github_auth.show_advanced;
+        }
+
+        if app.github_auth.show_advanced {
+            ui.add_space(4.0_f32);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("GitHub OAuth Client ID")
+                            .strong()
+                            .size(10.5_f32)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.github_auth.oauth_client_id)
+                            .hint_text("Ov23li...")
+                            .desired_width(210.0_f32),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("OAuth Client Secret")
+                            .strong()
+                            .size(10.5_f32)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.github_auth.oauth_client_secret)
+                            .password(true)
+                            .desired_width(210.0_f32),
+                    );
+                });
+            });
+            ui.label(
+                RichText::new("OAuth Redirect URI: http://127.0.0.1:8088/callback")
+                    .monospace()
+                    .size(9.5_f32)
+                    .color(TEXT_MUTED),
+            );
+        }
+        ui.add_space(12.0_f32);
+
+        ui.horizontal_wrapped(|ui| {
+            if render_google_sign_in_button(ui, !app.github_oauth_in_progress).clicked() {
+                app.start_github_oauth();
+            }
+
+            let save_btn = egui::Button::new(
+                RichText::new("Save Settings")
+                    .strong()
+                    .size(11.0_f32)
+                    .color(Color32::WHITE),
+            )
+            .fill(ACCENT_TEAL_BTN)
+            .rounding(Rounding::same(4.0_f32));
+            if ui.add(save_btn).clicked() {
+                app.save_github_collab_settings();
+            }
+
+            let verify_btn = egui::Button::new(
+                RichText::new("Verify Auth")
+                    .strong()
+                    .size(11.0_f32)
+                    .color(Color32::WHITE),
+            )
+            .fill(ACCENT_CYAN_DARK)
+            .rounding(Rounding::same(4.0_f32));
+            if ui.add(verify_btn).clicked() {
+                app.verify_github_auth();
+            }
+        });
+
+        ui.add_space(4.0_f32);
+        ui.label(
+            RichText::new("Opens GitHub in your browser (supports GitHub or Continue with Google).")
+                .size(10.0_f32)
+                .color(TEXT_MUTED),
+        );
+
+        if app.github_oauth_in_progress {
+            ui.add_space(6.0_f32);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Listening on http://127.0.0.1:8088/callback...")
+                        .size(10.5_f32)
+                        .color(ACCENT_AMBER),
+                );
+            });
+        } else if !app.github_auth.auth_status_note.is_empty() {
+            ui.add_space(8.0_f32);
+            let note_color = if app.github_auth.auth_verified {
+                Color32::from_rgb(74, 222, 128)
+            } else {
+                ACCENT_AMBER
+            };
+            ui.label(
+                RichText::new(&app.github_auth.auth_status_note)
+                    .monospace()
+                    .size(10.5_f32)
+                    .color(note_color),
+            );
+        }
+    });
 }
 
 fn render_media_pipeline_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
     ScrollArea::vertical()
         .id_source("media_pipeline_scroll")
         .show(ui, |ui| {
-            // Card A: Cloud Storage & Mount
-            surface_card()
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("CARD A: CLOUD STORAGE & MOUNT (RCLONE WEBDAV)")
-                            .strong()
-                            .size(11.5_f32)
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(8.0_f32);
-
-                    // Section 1: Google Drive Auth & Remote Name configuration
-                    ui.label(
-                        RichText::new("ACCOUNT AUTHORIZATION")
-                            .strong()
-                            .size(10.0_f32)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(4.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        if app.rclone_remote_authenticated {
-                            ui.label(
-                                RichText::new(format!(
-                                    "\u{25cf} Authenticated ({})",
-                                    app.storage_remote_name.trim()
-                                ))
-                                .monospace()
-                                .strong()
-                                .size(11.5_f32)
-                                .color(Color32::from_rgb(74, 222, 128)),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new("\u{25cb} Not Authenticated")
-                                    .monospace()
-                                    .strong()
-                                    .size(11.5_f32)
-                                    .color(ACCENT_AMBER),
-                            );
-                        }
-                        ui.add_space(10.0_f32);
-                        if render_google_sign_in_button(ui, !app.rclone_oauth_in_progress)
-                            .clicked()
-                        {
-                            app.start_google_drive_oauth();
-                        }
-
-                        if app.rclone_oauth_in_progress {
-                            ui.add_space(8.0_f32);
-                            ui.spinner();
-                            ui.label(
-                                RichText::new("Waiting for browser authorization...")
-                                    .size(10.5_f32)
-                                    .color(ACCENT_AMBER),
-                            );
-                        }
-                    });
-                    ui.add_space(6.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Remote Name:").size(11.0_f32).color(TEXT_SECONDARY));
-                        let remote_resp = ui.add(
-                            egui::TextEdit::singleline(&mut app.storage_remote_name)
-                                .desired_width(130.0_f32),
-                        );
-                        if remote_resp.changed() {
-                            app.check_rclone_remote_auth();
-                        }
-                        ui.add_space(10.0_f32);
-                        ui.label(
-                            RichText::new("Cloud Subfolder Path:")
-                                .size(11.0_f32)
-                                .color(TEXT_SECONDARY),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut app.storage_remote_subfolder)
-                                .desired_width(200.0_f32),
-                        );
-                    });
-
+            // Compact Storage Mount Status Strip (full Google Drive setup in Settings)
+            surface_card().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (label, color) = if app.z_drive_connected {
+                        ("\u{25cf} Z: Connected", Color32::from_rgb(74, 222, 128))
+                    } else {
+                        ("\u{25cf} Z: Disconnected", ACCENT_AMBER)
+                    };
+                    ui.label(RichText::new(label).monospace().strong().size(12.0_f32).color(color));
                     ui.add_space(10.0_f32);
-                    ui.separator();
-                    ui.add_space(8.0_f32);
-
-                    // Section 2: Virtual Mount controls
                     ui.label(
-                        RichText::new("VIRTUAL MOUNT CONTROLS")
-                            .strong()
-                            .size(10.0_f32)
-                            .color(TEXT_MUTED),
+                        RichText::new(format!(
+                            "Remote: {}:{}",
+                            app.storage_remote_name.trim(),
+                            app.storage_remote_subfolder.trim()
+                        ))
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(TEXT_MUTED),
                     );
-                    ui.add_space(4.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        let (label, color) = if app.z_drive_connected {
-                            ("\u{25cf} Z: Connected", Color32::from_rgb(74, 222, 128))
-                        } else {
-                            ("\u{25cf} Z: Disconnected", ACCENT_AMBER)
-                        };
-                        ui.label(RichText::new(label).monospace().strong().size(12.0_f32).color(color));
-                        ui.add_space(12.0_f32);
-                        ui.label(RichText::new("Drive:").size(11.0_f32).color(TEXT_SECONDARY));
-                        egui::ComboBox::from_id_source("drive_letter_combo")
-                            .selected_text(&app.storage_drive_letter)
-                            .width(64.0_f32)
-                            .show_ui(ui, |ui| {
-                                for d in ["Z:", "Y:", "X:"] {
-                                    ui.selectable_value(
-                                        &mut app.storage_drive_letter,
-                                        d.to_string(),
-                                        d,
-                                    );
-                                }
-                            });
-
-                        let can_remount = app.rclone_remote_authenticated || app.z_drive_connected;
-                        let remount_btn = egui::Button::new(
-                            RichText::new("Remount")
-                                .strong()
-                                .size(11.0_f32)
-                                .color(Color32::WHITE),
-                        )
-                        .fill(if can_remount {
-                            ACCENT_CYAN_DARK
-                        } else {
-                            BG_ELEVATED
-                        })
-                        .rounding(Rounding::same(4.0_f32));
-                        if ui.add_enabled(can_remount, remount_btn).clicked() {
-                            app.remount_z_drive();
-                        }
-
-                        let disc_btn = egui::Button::new(
-                            RichText::new("Disconnect")
-                                .strong()
-                                .size(11.0_f32)
-                                .color(ACCENT_RED),
-                        )
-                        .fill(BG_ELEVATED)
-                        .stroke(Stroke::new(1.0_f32, ACCENT_RED.linear_multiply(0.55_f32)))
-                        .rounding(Rounding::same(4.0_f32));
-                        if ui.add(disc_btn).clicked() {
-                            app.disconnect_z_drive();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Google Drive Settings").clicked() {
+                            app.settings_tab = crate::app::SettingsTab::GoogleDrive;
+                            app.current_view = AppView::Settings;
                         }
                     });
                 });
+            });
 
             ui.add_space(10.0_f32);
 
@@ -1309,13 +1586,105 @@ fn render_media_pipeline_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
             // Card C: Ingest & Hardware Transcode Queue
             surface_card()
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("CARD C: INGEST & HARDWARE TRANSCODE QUEUE")
-                            .strong()
-                            .size(11.5_f32)
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(8.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("CARD C: INGEST & HARDWARE TRANSCODE QUEUE")
+                                .strong()
+                                .size(11.5_f32)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let worker_running = app.is_transcode_worker_running();
+                            let worker_btn = egui::Button::new(
+                                RichText::new(if worker_running {
+                                    "Restart Worker"
+                                } else {
+                                    "Launch Transcode Worker"
+                                })
+                                .strong()
+                                .size(11.0_f32)
+                                .color(Color32::WHITE),
+                            )
+                            .fill(if worker_running {
+                                ACCENT_TEAL_BTN
+                            } else {
+                                ACCENT_CYAN_DARK
+                            })
+                            .rounding(Rounding::same(4.0_f32));
+                            if ui.add(worker_btn).clicked() {
+                                app.launch_transcode_worker();
+                            }
+                            ui.add_space(8.0_f32);
+                            let (dot, dot_col) = if worker_running {
+                                ("\u{25cf} Worker Running", Color32::from_rgb(74, 222, 128))
+                            } else {
+                                ("\u{25cb} Worker Idle", TEXT_MUTED)
+                            };
+                            ui.label(
+                                RichText::new(dot)
+                                    .monospace()
+                                    .strong()
+                                    .size(10.5_f32)
+                                    .color(dot_col),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0_f32);
+
+                    // Selectable Encoding Presets
+                    Frame::none()
+                        .fill(BG_ELEVATED)
+                        .rounding(Rounding::same(6.0_f32))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .inner_margin(Margin::symmetric(10.0_f32, 8.0_f32))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Codec:").strong().size(10.5_f32).color(TEXT_SECONDARY));
+                                egui::ComboBox::from_id_source("transcode_codec_combo")
+                                    .selected_text(app.transcode_settings.codec.label())
+                                    .width(210.0_f32)
+                                    .show_ui(ui, |ui| {
+                                        for c in crate::transcode::TranscodeCodec::ALL {
+                                            ui.selectable_value(
+                                                &mut app.transcode_settings.codec,
+                                                c,
+                                                c.label(),
+                                            );
+                                        }
+                                    });
+
+                                ui.add_space(8.0_f32);
+                                ui.label(RichText::new("Resolution:").strong().size(10.5_f32).color(TEXT_SECONDARY));
+                                egui::ComboBox::from_id_source("transcode_res_combo")
+                                    .selected_text(app.transcode_settings.resolution.label())
+                                    .width(135.0_f32)
+                                    .show_ui(ui, |ui| {
+                                        for r in crate::transcode::TranscodeResolution::ALL {
+                                            ui.selectable_value(
+                                                &mut app.transcode_settings.resolution,
+                                                r,
+                                                r.label(),
+                                            );
+                                        }
+                                    });
+
+                                ui.add_space(8.0_f32);
+                                ui.label(RichText::new("Framerate:").strong().size(10.5_f32).color(TEXT_SECONDARY));
+                                egui::ComboBox::from_id_source("transcode_fps_combo")
+                                    .selected_text(app.transcode_settings.fps.label())
+                                    .width(80.0_f32)
+                                    .show_ui(ui, |ui| {
+                                        for f in crate::transcode::TranscodeFps::ALL {
+                                            ui.selectable_value(
+                                                &mut app.transcode_settings.fps,
+                                                f,
+                                                f.label(),
+                                            );
+                                        }
+                                    });
+                            });
+                        });
+                    ui.add_space(10.0_f32);
 
                     ui.horizontal_wrapped(|ui| {
                         let browse_btn = egui::Button::new(
@@ -1324,7 +1693,7 @@ fn render_media_pipeline_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
                                 .size(11.5_f32)
                                 .color(Color32::WHITE),
                         )
-                        .fill(ACCENT_CYAN_DARK)
+                        .fill(ACCENT_TEAL_BTN)
                         .rounding(Rounding::same(4.0_f32));
                         if ui.add(browse_btn).clicked() {
                             app.browse_and_stage_clips();
@@ -1337,29 +1706,6 @@ fn render_media_pipeline_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
                                 .size(10.5_f32)
                                 .color(TEXT_MUTED),
                         );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let worker_running = app.is_transcode_worker_running();
-                            let worker_btn = egui::Button::new(
-                                RichText::new(if worker_running {
-                                    "Transcode Worker Running"
-                                } else {
-                                    "Launch Transcode Worker"
-                                })
-                                .strong()
-                                .size(11.0_f32)
-                                .color(Color32::WHITE),
-                            )
-                            .fill(if worker_running {
-                                ACCENT_TEAL_BTN
-                            } else {
-                                ACCENT_AMBER
-                            })
-                            .rounding(Rounding::same(4.0_f32));
-                            if ui.add(worker_btn).clicked() {
-                                app.launch_transcode_worker();
-                            }
-                        });
                     });
 
                     ui.add_space(10.0_f32);
@@ -1373,7 +1719,7 @@ fn render_media_pipeline_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
 
                     if app.ingest_queue.is_empty() {
                         ui.label(
-                            RichText::new("No clips queued yet. Click \"Browse Clips to Ingest...\" to stage footage.")
+                            RichText::new("No clips queued yet. Select a preset above and click \"Browse Clips to Ingest...\".")
                                 .size(11.0_f32)
                                 .color(TEXT_MUTED),
                         );
@@ -1381,21 +1727,33 @@ fn render_media_pipeline_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
                         egui::Grid::new("ingest_queue_grid")
                             .num_columns(4)
                             .striped(true)
-                            .spacing(Vec2::new(12.0_f32, 6.0_f32))
+                            .spacing(Vec2::new(14.0_f32, 6.0_f32))
                             .show(ui, |ui| {
                                 ui.label(RichText::new("File").strong().size(10.5_f32).color(TEXT_MUTED));
-                                ui.label(RichText::new("Target Profile").strong().size(10.5_f32).color(TEXT_MUTED));
+                                ui.label(RichText::new("Preset").strong().size(10.5_f32).color(TEXT_MUTED));
                                 ui.label(RichText::new("Destination").strong().size(10.5_f32).color(TEXT_MUTED));
                                 ui.label(RichText::new("Status").strong().size(10.5_f32).color(TEXT_MUTED));
                                 ui.end_row();
                                 for job in &app.ingest_queue {
                                     ui.label(RichText::new(&job.filename).size(11.0_f32).color(TEXT_PRIMARY));
-                                    ui.label(RichText::new(&job.profile).monospace().size(10.5_f32).color(ACCENT_CYAN));
+                                    Frame::none()
+                                        .fill(BG_ELEVATED)
+                                        .rounding(Rounding::same(4.0_f32))
+                                        .stroke(Stroke::new(1.0_f32, ACCENT_CYAN.linear_multiply(0.45_f32)))
+                                        .inner_margin(Margin::symmetric(6.0_f32, 2.0_f32))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(&job.profile)
+                                                    .monospace()
+                                                    .size(10.0_f32)
+                                                    .color(ACCENT_CYAN),
+                                            );
+                                        });
                                     ui.label(RichText::new(&job.target_path).monospace().size(10.0_f32).color(TEXT_SECONDARY));
                                     let (st_text, st_color) = match &job.status {
-                                        crate::app::IngestStatus::Queued => ("Queued".to_string(), ACCENT_AMBER),
-                                        crate::app::IngestStatus::Staged => ("Staged".to_string(), ACCENT_TEAL),
-                                        crate::app::IngestStatus::Error(e) => (format!("Error: {e}"), ACCENT_RED),
+                                        crate::app::IngestStatus::Queued => ("\u{25cb} Queued".to_string(), ACCENT_AMBER),
+                                        crate::app::IngestStatus::Staged => ("\u{25cf} Staged".to_string(), ACCENT_TEAL),
+                                        crate::app::IngestStatus::Error(e) => (format!("\u{26a0} {e}"), ACCENT_RED),
                                     };
                                     ui.label(RichText::new(st_text).strong().size(10.5_f32).color(st_color));
                                     ui.end_row();
@@ -1489,20 +1847,112 @@ fn render_workspace_view(app: &mut ResolveSidecarApp, ui: &mut egui::Ui) {
     });
 }
 
+fn distinct_editors(commits: &[CommitNodeInfo]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for c in commits {
+        let name = c.author.trim();
+        if !name.is_empty() && seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+fn filter_and_remap_commits(
+    commits: &[CommitNodeInfo],
+    hidden_editors: &HashSet<String>,
+    focused_editor: Option<&str>,
+) -> Vec<CommitNodeInfo> {
+    let raw_by_id: HashMap<&str, &CommitNodeInfo> = commits
+        .iter()
+        .map(|c| (c.full_id.as_str(), c))
+        .collect();
+    let is_visible = |c: &CommitNodeInfo| -> bool { !hidden_editors.contains(c.author.trim()) };
+    let visible_ids: HashSet<&str> = commits
+        .iter()
+        .filter(|c| is_visible(c))
+        .map(|c| c.full_id.as_str())
+        .collect();
+
+    // Assign parallel side lanes per active editor (Column 0 = Main, Column 1+ = Editors)
+    let mut editor_lanes: HashMap<String, usize> = HashMap::new();
+    let mut next_lane = 1usize;
+    for c in commits {
+        if is_visible(c) && c.branch_kind != CommitBranchKind::Main {
+            let key = c.author.trim().to_string();
+            if !key.is_empty() && !editor_lanes.contains_key(&key) {
+                editor_lanes.insert(key, next_lane);
+                next_lane += 1;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(commits.len());
+    for c in commits {
+        if !is_visible(c) {
+            continue;
+        }
+        let mut bridged_parents: Vec<String> = Vec::new();
+        let mut stack: Vec<String> = c.parent_ids.clone();
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some(pid) = stack.pop() {
+            if !visited.insert(pid.clone()) {
+                continue;
+            }
+            if visible_ids.contains(pid.as_str()) {
+                if !bridged_parents.iter().any(|p| p == &pid) {
+                    bridged_parents.push(pid);
+                }
+            } else if let Some(hidden_parent) = raw_by_id.get(pid.as_str()) {
+                for gp in &hidden_parent.parent_ids {
+                    stack.push(gp.clone());
+                }
+            }
+        }
+
+        let mut cloned = c.clone();
+        cloned.parent_ids = bridged_parents;
+        if let Some(focus) = focused_editor {
+            if cloned.author.trim().eq_ignore_ascii_case(focus.trim()) {
+                cloned.lane = 0;
+            } else {
+                cloned.lane = *editor_lanes.get(cloned.author.trim()).unwrap_or(&1);
+            }
+        } else if cloned.branch_kind == CommitBranchKind::Main {
+            cloned.lane = 0;
+        } else {
+            cloned.lane = *editor_lanes
+                .get(cloned.author.trim())
+                .unwrap_or(&cloned.lane.max(1));
+        }
+        out.push(cloned);
+    }
+    out
+}
+
 fn render_dag_column(app: &mut ResolveSidecarApp, ui: &mut egui::Ui, width: f32, height: f32) {
     let avail_w = ui.available_width().min(width);
     ui.set_max_width(avail_w);
     Frame::none()
         .fill(BG_SURFACE)
-        .rounding(Rounding::same(6.0_f32))
+        .rounding(Rounding::same(10.0_f32))
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .shadow(card_shadow())
         .inner_margin(Margin::same(12.0_f32))
         .show(ui, |ui| {
             let avail_w = ui.available_width().min((width - 24.0_f32).max(160.0_f32));
             ui.set_max_width(avail_w);
             ui.set_min_height((height - 24.0_f32).max(180.0_f32));
 
-            let groups = build_commit_groups(&app.commits, &app.expanded_group_ids);
+            let editors = distinct_editors(&app.commits);
+            let display_commits = filter_and_remap_commits(
+                &app.commits,
+                &app.hidden_editors,
+                app.focused_editor.as_deref(),
+            );
+            let groups = build_commit_groups(&display_commits, &app.expanded_group_ids);
             let collapsed_group_count = groups
                 .iter()
                 .filter(|g| g.commits.len() > 1 && !g.is_expanded)
@@ -1577,9 +2027,119 @@ fn render_dag_column(app: &mut ResolveSidecarApp, ui: &mut egui::Ui, width: f32,
             });
             ui.add_space(6.0_f32);
 
-            if app.commits.is_empty() {
+            if !editors.is_empty() {
+                Frame::none()
+                    .fill(BG_ELEVATED)
+                    .rounding(Rounding::same(6.0_f32))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(8.0_f32, 5.0_f32))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("TREES:")
+                                    .strong()
+                                    .size(9.5_f32)
+                                    .color(TEXT_MUTED),
+                            );
+                            for ed in &editors {
+                                let is_hidden = app.hidden_editors.contains(ed);
+                                let vis_color = if is_hidden {
+                                    TEXT_MUTED
+                                } else {
+                                    TEXT_PRIMARY
+                                };
+                                let eye_icon = if is_hidden { "\u{25cb}" } else { "\u{1f441}" };
+                                let vis_btn = egui::Button::new(
+                                    RichText::new(format!("{eye_icon} {ed}"))
+                                        .size(10.5_f32)
+                                        .color(vis_color),
+                                )
+                                .fill(if is_hidden {
+                                    BG_BASE
+                                } else {
+                                    BG_SURFACE
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_hidden {
+                                        BORDER_SUBTLE
+                                    } else {
+                                        ACCENT_CYAN.linear_multiply(0.55_f32)
+                                    },
+                                ))
+                                .rounding(Rounding::same(12.0_f32));
+                                if ui
+                                    .add(vis_btn)
+                                    .on_hover_text(if is_hidden {
+                                        "Show editor branch & commits"
+                                    } else {
+                                        "Hide editor branch & commits"
+                                    })
+                                    .clicked()
+                                {
+                                    if is_hidden {
+                                        app.hidden_editors.remove(ed);
+                                    } else {
+                                        app.hidden_editors.insert(ed.clone());
+                                    }
+                                }
+                            }
+
+                            let main_active = app.focused_editor.is_none();
+                            let main_btn = egui::Button::new(
+                                RichText::new("\u{2605} Main")
+                                    .strong()
+                                    .size(10.0_f32)
+                                    .color(if main_active {
+                                        Color32::WHITE
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                            )
+                            .fill(if main_active {
+                                ACCENT_CYAN_DARK
+                            } else {
+                                BG_SURFACE
+                            })
+                            .rounding(Rounding::same(12.0_f32));
+                            if ui
+                                .add(main_btn)
+                                .on_hover_text("Center Main branch on Column 0")
+                                .clicked()
+                            {
+                                app.focused_editor = None;
+                            }
+
+                            if app.focused_editor.is_some() || !app.hidden_editors.is_empty() {
+                                let reset_btn = egui::Button::new(
+                                    RichText::new("Show All")
+                                        .strong()
+                                        .size(10.0_f32)
+                                        .color(ACCENT_AMBER),
+                                )
+                                .fill(BG_SURFACE)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    ACCENT_AMBER.linear_multiply(0.5_f32),
+                                ))
+                                .rounding(Rounding::same(12.0_f32));
+                                if ui.add(reset_btn).clicked() {
+                                    app.focused_editor = None;
+                                    app.hidden_editors.clear();
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(6.0_f32);
+            }
+
+            if display_commits.is_empty() {
                 ui.label(
-                    RichText::new("No milestone commits yet.")
+                    RichText::new(if app.commits.is_empty() {
+                        "No milestone commits yet."
+                    } else {
+                        "All editor trees are currently hidden. Click 'Show All' above."
+                    })
                         .size(12.0_f32)
                         .color(TEXT_SECONDARY),
                 );
@@ -1601,7 +2161,8 @@ fn render_dag_column(app: &mut ResolveSidecarApp, ui: &mut egui::Ui, width: f32,
             }
 
             // Map every raw commit OID to the visible node OID representing it
-            let mut oid_to_visible: HashMap<&str, &str> = HashMap::with_capacity(app.commits.len());
+            let mut oid_to_visible: HashMap<&str, &str> =
+                HashMap::with_capacity(display_commits.len());
             for g in &groups {
                 if g.commits.len() > 1 && !g.is_expanded {
                     for c in &g.commits {
@@ -2448,6 +3009,16 @@ fn render_tickets_drawer(app: &mut ResolveSidecarApp, ui: &mut egui::Ui, content
                     .size(9.5_f32)
                     .color(TEXT_MUTED),
             );
+            ui.add_space(4.0_f32);
+            ui.checkbox(
+                &mut app.new_ticket_send_to_github,
+                RichText::new(format!(
+                    "Send to GitHub Issues ({})",
+                    crate::tickets::LANYA_GITHUB_REPO
+                ))
+                .size(10.5_f32)
+                .color(TEXT_SECONDARY),
+            );
             ui.add_space(6.0_f32);
 
             let can_submit = !app.new_ticket_title.trim().is_empty();
@@ -2551,6 +3122,15 @@ fn render_tickets_drawer(app: &mut ResolveSidecarApp, ui: &mut egui::Ui, content
                         RichText::new(&t.description)
                             .size(11.0_f32)
                             .color(TEXT_SECONDARY),
+                    );
+                }
+                if let Some(ref gh_url) = t.github_issue_url {
+                    ui.add_space(3.0_f32);
+                    ui.hyperlink_to(
+                        RichText::new("GitHub Issue \u{2197}")
+                            .size(10.0_f32)
+                            .color(ACCENT_CYAN),
+                        gh_url,
                     );
                 }
             });
@@ -2840,5 +3420,52 @@ mod tests {
         exp2.insert("c2_0000".to_string());
         let groups_exp = build_commit_groups(&commits, &exp2);
         assert!(groups_exp[0].is_expanded);
+    }
+
+    #[test]
+    fn filter_and_remap_commits_bridges_ancestors_and_centers_focus() {
+        let c1 = CommitNodeInfo {
+            full_id: "c1".to_string(),
+            short_id: "c1".to_string(),
+            message: "root".to_string(),
+            author: "Zane".to_string(),
+            time: "1m ago".to_string(),
+            timestamp_secs: 100,
+            tag: None,
+            parent_ids: vec![],
+            lane: 0,
+            is_merge: false,
+            branch_kind: CommitBranchKind::Main,
+            branch_name: Some("main".to_string()),
+            tracks: vec!["V1".to_string()],
+        };
+        let mut c2 = c1.clone();
+        c2.full_id = "c2".to_string();
+        c2.author = "Bill".to_string();
+        c2.lane = 1;
+        c2.parent_ids = vec!["c1".to_string()];
+
+        let mut c3 = c1.clone();
+        c3.full_id = "c3".to_string();
+        c3.author = "Zane".to_string();
+        c3.lane = 0;
+        c3.parent_ids = vec!["c2".to_string()];
+
+        let raw = vec![c3.clone(), c2.clone(), c1.clone()];
+
+        // Hide Bill: c3 must bridge directly to c1 without orphaned connector to c2
+        let mut hidden = HashSet::new();
+        hidden.insert("Bill".to_string());
+        let filtered = filter_and_remap_commits(&raw, &hidden, None);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].parent_ids, vec!["c1".to_string()]);
+
+        // Center Bill: Bill moves to lane 0, Zane shifts off lane 0
+        hidden.clear();
+        let centered = filter_and_remap_commits(&raw, &hidden, Some("Bill"));
+        let bill_node = centered.iter().find(|c| c.author == "Bill").unwrap();
+        let zane_node = centered.iter().find(|c| c.author == "Zane").unwrap();
+        assert_eq!(bill_node.lane, 0);
+        assert_eq!(zane_node.lane, 1);
     }
 }

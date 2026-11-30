@@ -1,6 +1,9 @@
 use git2::{IndexAddOption, Repository, Signature};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::process::Command;
+
+pub(crate) const LANYA_GITHUB_REPO: &str = "THEREDNECK1/Lanya";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub(crate) enum TicketCategory {
@@ -45,6 +48,8 @@ pub(crate) struct Ticket {
     pub(crate) status: TicketStatus,
     pub(crate) commit_hash: String,
     pub(crate) timeline_name: String,
+    #[serde(default)]
+    pub(crate) github_issue_url: Option<String>,
 }
 
 pub(crate) fn tickets_file_path(repo_path: &Path) -> std::path::PathBuf {
@@ -114,6 +119,101 @@ pub(crate) fn save_and_commit_tickets(
     Ok(())
 }
 
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            b'\n' => out.push_str("%0A"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub(crate) fn submit_github_issue(ticket: &Ticket, pat_token: Option<&str>) -> Result<String, String> {
+    let label = match ticket.category {
+        TicketCategory::BugReport => "bug",
+        TicketCategory::FeatureIdea => "enhancement",
+        TicketCategory::Nitpick => "feedback",
+    };
+    let body = format!(
+        "**Category:** {}\n**Reporter:** {}\n**Timeline:** {} (`{}`)\n**Timestamp:** {}\n\n---\n\n{}",
+        ticket.category.label(),
+        ticket.author,
+        ticket.timeline_name,
+        ticket.commit_hash,
+        ticket.created_at,
+        if ticket.description.trim().is_empty() {
+            "(No description provided)"
+        } else {
+            ticket.description.trim()
+        }
+    );
+
+    if let Some(tok) = pat_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let payload = serde_json::json!({
+            "title": format!("[{}] {}", ticket.category.label(), ticket.title),
+            "body": body,
+            "labels": [label],
+        })
+        .to_string();
+
+        let mut curl = Command::new("curl.exe");
+        curl.args([
+            "-s",
+            "-X",
+            "POST",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Lanya-App",
+            "-H",
+            &format!("Authorization: Bearer {tok}"),
+            "-d",
+            &payload,
+            &format!("https://api.github.com/repos/{LANYA_GITHUB_REPO}/issues"),
+        ]);
+        crate::configure_hidden_command(&mut curl);
+
+        let out = curl
+            .output()
+            .map_err(|e| format!("Failed to run curl.exe: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("GitHub API curl exited with {}", out.status));
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let json: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid JSON from GitHub Issues API: {e}"))?;
+        if let Some(url) = json.get("html_url").and_then(|v| v.as_str()) {
+            return Ok(url.to_string());
+        }
+        let msg = json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GitHub API did not return html_url");
+        return Err(msg.to_string());
+    }
+
+    // No GitHub token: open pre-filled GitHub Issue form in the user's browser
+    let issue_url = format!(
+        "https://github.com/{LANYA_GITHUB_REPO}/issues/new?title={}&body={}&labels={}",
+        percent_encode(&format!("[{}] {}", ticket.category.label(), ticket.title)),
+        percent_encode(&body),
+        percent_encode(label)
+    );
+    let mut open_cmd = Command::new("cmd");
+    open_cmd.args(["/C", "start", "", &issue_url]);
+    crate::configure_hidden_command(&mut open_cmd);
+    open_cmd
+        .spawn()
+        .map_err(|e| format!("Failed to open GitHub Issues in browser: {e}"))?;
+    Ok(issue_url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +238,7 @@ mod tests {
             status: TicketStatus::Open,
             commit_hash: "abc1234".to_string(),
             timeline_name: "Cut 1".to_string(),
+            github_issue_url: None,
         }];
 
         save_and_commit_tickets(&dir, &tickets, "ticket: Tighten cut at 00:01:12").unwrap();
